@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import os
+
+import pytest
+
+import binaryninja as bn
+from string_decoder import bn_adapter as A
+from string_decoder.core import ciphers as C
+from string_decoder.core.errors import ParseError
+from string_decoder.core.extract import LAYOUTS, TERMINATORS
+from string_decoder.core.pipeline import step_names
+from string_decoder.core.profiles import DecoderProfile, load_profiles, save_profiles
+
+BASE = 0x1000
+RECIPE = "xor_single(0x55)"
+
+
+def make_view():
+    data = bytearray(0x200)
+    data[0x00:0x0D] = C.xor_single(b"kernel32.dll", 0x55) + b"\x00"
+    data[0x40:0x4D] = b"\x0c" + C.xor_single(b"advapi32.dll", 0x55)
+    data[0x80:0x8E] = C.xor_single(b"GetProcAddress", 0x5A)
+    return bn.BinaryView(bytes(data), start=BASE)
+
+
+def make_calls():
+    bv = make_view()
+    decryptor = bv.add_function(0x2000, "decrypt")
+    caller = bv.add_function(0x3000, "main", 0x100)
+    bv.add_call(caller, 0x3010, decryptor.start, [BASE, 12])
+    bv.add_call(caller, 0x3020, decryptor.start, [BASE + 0x41, 12])
+    bv.add_call(caller, 0x3030, decryptor.start, [None, 0])
+    return bv, decryptor, caller
+
+
+def profiles_file():
+    return A.profiles_path()
+
+
+def logged(level):
+    return [line for lvl, line, _ in bn.LOG if lvl == level]
+
+
+# ---------------------------------------------------------------------------
+# configuration and selection
+# ---------------------------------------------------------------------------
+
+def test_read_config_defaults(plugin_env):
+    config = plugin_env.read_config()
+    assert config == plugin_env.Config()
+    assert config.warnings == ()
+    assert bn.Settings.rejected == []
+
+
+def test_read_config_validates_values(plugin_env):
+    bn.Settings.values.update({
+        "stringDecoder.scoreThreshold": 2.0,
+        "stringDecoder.stringLayout": "bogus",
+        "stringDecoder.terminator": "eol",
+        "stringDecoder.bruteForceFamilies": ["xor_single", "rc4", "xor_single"],
+        "stringDecoder.maxLength": 0,
+        "stringDecoder.bruteForceTop": 1000,
+        "stringDecoder.defaultRecipe": "not",
+    })
+    config = plugin_env.read_config()
+    assert config.threshold == 0.5 and config.layout == "cstring" and config.terminator == "auto"
+    assert config.families == ("xor_single",) and config.max_length == 1 and config.top == 100
+    assert config.default_recipe == "not"
+    assert len(config.warnings) == 5
+    bn.Settings.values["stringDecoder.bruteForceFamilies"] = ["rc4"]
+    assert plugin_env.read_config().families == plugin_env.PLUGIN_DEFAULT_FAMILIES
+
+
+def test_read_config_without_registered_settings(plugin_env):
+    bn.Settings._reset()
+    assert plugin_env.read_config() == plugin_env.Config()
+
+
+def test_resolve_selection(plugin_env):
+    config = plugin_env.read_config()
+    profile = DecoderProfile.from_recipe("mine", "xor_single(0x5a)", 0.7)
+    selection = plugin_env.resolve_selection(1, "", [profile], config)
+    assert selection.threshold == 0.7 and selection.label.startswith("profile mine: ")
+    selection = plugin_env.resolve_selection(0, b" xor_single(0x55) ", [profile], config)
+    assert selection.label == "xor_single(key=0x55)" and selection.threshold == config.threshold
+    assert plugin_env.resolve_selection(7, RECIPE, [profile], config).label == "xor_single(key=0x55)"
+    for recipe in ("", "   ", None):
+        with pytest.raises(ParseError):
+            plugin_env.resolve_selection(0, recipe, [], config)
+    with pytest.raises(ParseError):
+        plugin_env.resolve_selection(0, "rot13", [], config)
+
+
+# ---------------------------------------------------------------------------
+# decode commands
+# ---------------------------------------------------------------------------
+
+def test_decode_selection(plugin_env):
+    bv = make_view()
+    bn.UI_ENABLED = True
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "Decoded terminator": TERMINATORS.index("nul")})
+    task = plugin_env.cmd_decode_selection(bv, BASE, 12)
+    assert task.error is None
+    [result] = task.outcome
+    assert result.outcome.text == "kernel32.dll" and result.outcome.plausible
+    assert bv.comments[BASE] == '[decoded] "kernel32.dll"'
+    title, markdown, plaintext = bv.reports[-1]
+    assert title == "String Decoder: decoded selection" and "kernel32.dll" in markdown
+    assert plaintext.startswith("0x1000")
+    assert task.progress_history[0].startswith("String Decoder: decoding 12 byte(s)")
+
+
+def test_decode_selection_cancelled_or_invalid(plugin_env):
+    bv = make_view()
+    assert plugin_env.cmd_decode_selection(bv, BASE, 13) is None  # form cancelled
+    bn.UI_ENABLED = True
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": "xor_single(0x100)"})
+    assert plugin_env.cmd_decode_selection(bv, BASE, 13) is None
+    assert "Invalid decoder" in bn.MESSAGES[-1][1] and bn.MESSAGES[-1][2] == bn.MessageBoxIcon.ErrorIcon
+    assert bv.comments == {}
+
+
+def test_decode_selection_without_ui_logs_the_report(plugin_env):
+    bv = make_view()
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE})
+    plugin_env.cmd_decode_selection(bv, BASE, 12)
+    assert bv.reports == []
+    assert any("kernel32.dll" in line for line in logged("info"))
+
+
+def test_decode_at_with_layout(plugin_env):
+    bv = make_view()
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "String layout": LAYOUTS.index("prefix8"),
+                               "Fixed length / max length": 64})
+    task = plugin_env.cmd_decode_at(bv, BASE + 0x40)
+    assert task.outcome[0].outcome.text == "advapi32.dll"
+    assert bv.comments[BASE + 0x40] == '[decoded] "advapi32.dll"'
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "String layout": LAYOUTS.index("fixed"),
+                               "Fixed length / max length": 12})
+    assert plugin_env.cmd_decode_at(bv, BASE).outcome[0].outcome.text == "kernel32.dll"
+    # the layout of the last run is remembered for this binary, so choose cstring again
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE,
+                               "String layout": LAYOUTS.index("cstring")})
+    assert plugin_env.cmd_decode_at(bv, BASE).outcome[0].outcome.text == "kernel32.dll"
+
+
+def test_decode_at_rejects_bad_lengths(plugin_env):
+    bv = make_view()
+    for length in (0, -5, None, True, 10 ** 9):
+        bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "Fixed length / max length": length})
+        assert plugin_env.cmd_decode_at(bv, BASE) is None
+    assert len(logged("error")) == 5
+
+
+def test_decode_calls_end_to_end(plugin_env):
+    bv, decryptor, caller = make_calls()
+    bn.Settings.values["stringDecoder.highlightCallSites"] = True
+    bn.UI_ENABLED = True
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "Length argument (-1 = none, use the layout)": 1})
+    task = plugin_env.cmd_decode_calls(bv, decryptor)
+    assert task.error is None
+    texts = [item.outcome.text for item in task.outcome]
+    assert texts == ["kernel32.dll", "advapi32.dll", ""]
+    assert "argument 0 is not a constant" in task.outcome[2].outcome.error
+    assert caller.comments == {0x3010: '[decoded] "kernel32.dll"', 0x3020: '[decoded] "advapi32.dll"'}
+    assert bv.comments[BASE] == '[decoded] "kernel32.dll"'
+    assert set(caller.highlights) == {0x3010, 0x3020}
+    markdown = bv.reports[-1][1]
+    assert "3 string(s), 2 plausible, 1 failed" in markdown
+    assert any(item.startswith("String Decoder: decoding call sites (") for item in task.progress_history)
+
+
+def test_decode_calls_with_a_saved_profile_and_layout(plugin_env):
+    bv, decryptor, caller = make_calls()
+    save_profiles(profiles_file(), [DecoderProfile.from_recipe("x55", RECIPE, 0.5)])
+    bn.queue_response("form", {"Decoder": 1, "Recipe (ignored when a profile is chosen)": ""})
+    task = plugin_env.cmd_decode_calls(bv, decryptor)
+    assert [item.outcome.text for item in task.outcome][:1] == ["kernel32.dll"]
+    assert bv.reports == []
+    bn.UI_ENABLED = True
+    bn.queue_response("form", {"Decoder": 1, "Recipe (ignored when a profile is chosen)": ""})
+    plugin_env.cmd_decode_calls(bv, decryptor)
+    assert "Recipe: profile x55: xor\\_single(key=0x55)" in bv.reports[-1][1]
+
+
+def test_decode_calls_input_validation(plugin_env):
+    bv, decryptor, _ = make_calls()
+    for answer in ({"Pointer argument (0 = first)": 32}, {"Pointer argument (0 = first)": -1},
+                   {"Length argument (-1 = none, use the layout)": -2},
+                   {"Pointer argument (0 = first)": 1, "Length argument (-1 = none, use the layout)": 1},
+                   {"Pointer argument (0 = first)": None}):
+        bn.queue_response("form", dict(answer, **{"Recipe (ignored when a profile is chosen)": RECIPE}))
+        assert plugin_env.cmd_decode_calls(bv, decryptor) is None
+    assert len(logged("error")) == 5
+
+
+def test_decode_calls_cancellation_and_no_callers(plugin_env):
+    bv, decryptor, caller = make_calls()
+    bn.BackgroundTaskThread.auto_cancel_after = 1
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE})
+    task = plugin_env.cmd_decode_calls(bv, decryptor)
+    assert task.cancelled
+    assert any("cancelled" in line for line in logged("info"))
+    bn.BackgroundTaskThread.auto_cancel_after = None
+    lonely = bv.add_function(0x2800, "lonely")
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE})
+    assert plugin_env.cmd_decode_calls(bv, lonely).outcome == []
+    assert any("no calls of lonely" in line for line in logged("warn"))
+
+
+def test_corrupt_profile_file_does_not_block_decoding(plugin_env):
+    bv = make_view()
+    os.makedirs(os.path.dirname(profiles_file()))
+    with open(profiles_file(), "w", encoding="utf-8") as handle:
+        handle.write("{broken")
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE})
+    task = plugin_env.cmd_decode_selection(bv, BASE, 12)
+    assert task.outcome[0].outcome.text == "kernel32.dll"
+    assert any("saved profiles unavailable" in line for line in logged("warn"))
+
+
+def brute_answer(**answers):
+    from string_decoder import plugin
+
+    prompt = "Families (comma-separated; " + ", ".join(plugin.FAMILIES) + ")"
+    answer = {}
+    if "families" in answers:
+        answer[prompt] = answers.pop("families")
+    answer.update(answers)
+    bn.queue_response("form", answer)
+
+
+def test_brute_force_command(plugin_env):
+    bv = make_view()
+    bn.UI_ENABLED = True
+    brute_answer()
+    task = plugin_env.cmd_brute_force(bv, BASE + 0x80, 14)
+    best = task.outcome[0]
+    assert dict(best.config) == {"name": "xor_single", "key": 0x5A} and best.output == b"GetProcAddress"
+    title, markdown, plaintext = bv.reports[-1]
+    assert title == "String Decoder: brute force at 0x1080"
+    assert "xor\\_single(key=0x5a)" in markdown and plaintext.splitlines()[0].endswith("xor_single(key=0x5a)")
+    assert any("best candidate: xor_single(key=0x5a)" in line for line in logged("info"))
+    brute_answer()
+    assert plugin_env.cmd_brute_force(bv, 0x9000, 8).outcome == []
+    assert any("no readable bytes" in line for line in logged("warn"))
+    brute_answer(families="not")
+    assert plugin_env.cmd_brute_force(bv, BASE + 0x100, 8).outcome == []  # NOT of zero bytes is no text
+    assert any("no brute-force candidate" in line for line in logged("info"))
+    assert plugin_env.cmd_brute_force(bv, BASE, 4) is None  # dialog cancelled
+
+
+def test_brute_force_uses_a_bounded_prefix_of_large_selections(plugin_env, monkeypatch):
+    bv = make_view()
+    monkeypatch.setattr(plugin_env, "BRUTE_FORCE_MAX_INPUT", 8)
+    brute_answer(families="xor_single, add_sub")
+    task = plugin_env.cmd_brute_force(bv, BASE + 0x80, 14)
+    assert all(len(candidate.output) == 8 for candidate in task.outcome)
+    assert b"GetProcA" in [candidate.output for candidate in task.outcome]
+    assert any("uses the first 8 of 14 selected bytes" in line for line in logged("warn"))
+
+
+def test_many_annotation_problems_are_summarised(plugin_env):
+    bv = make_view()
+    bn.Settings.values["stringDecoder.patchBytes"] = True
+    bn.Settings.values["stringDecoder.onlyPlausible"] = False
+    results = [A.decode_range(bv, BASE + index, 2, plugin_env.parse_recipe("hex_encode")) for index in range(25)]
+    selection = plugin_env.Selection(plugin_env.parse_recipe("hex_encode"), 0.5, "hex_encode")
+    task = plugin_env.DecoderTask("t", lambda task: None)
+    plugin_env._finish(bv, task, "test", results, selection, plugin_env.read_config())
+    warnings = logged("warn")
+    assert len([line for line in warnings if "not patched" in line]) == plugin_env.MAX_LOGGED
+    assert "5 more annotation problem(s) not shown" in warnings
+    assert len([line for line in bn.LOG if line[0] == "debug"]) == plugin_env.MAX_LOGGED
+
+
+# ---------------------------------------------------------------------------
+# profile commands
+# ---------------------------------------------------------------------------
+
+def save_answer(name="xor", recipe=RECIPE, threshold="0.6", description="demo"):
+    bn.queue_response("form", {"Profile name": name, "Recipe": recipe, "Score threshold (0 to 1)": threshold,
+                               "Description": description})
+
+
+def test_save_show_and_delete_profiles(plugin_env):
+    bv = make_view()
+    save_answer()
+    saved = plugin_env.cmd_save_profile(bv)
+    assert saved.name == "xor" and saved.scoring_threshold == 0.6
+    assert load_profiles(profiles_file()) == [saved]
+    save_answer(recipe="xor_single(0x56)")  # same name: replaced
+    plugin_env.cmd_save_profile(bv)
+    save_answer(name="second", threshold=" 1 ")
+    plugin_env.cmd_save_profile(bv)
+    stored = load_profiles(profiles_file())
+    assert [profile.name for profile in stored] == ["xor", "second"] and stored[0].recipe == "xor_single(key=0x56)"
+    bn.UI_ENABLED = True
+    assert plugin_env.cmd_show_profiles(bv) == stored
+    assert "| second | 1.00 |" in bv.reports[-1][1]
+    bn.queue_response("choice", 0)
+    assert plugin_env.cmd_delete_profile(bv) == "xor"
+    assert [profile.name for profile in load_profiles(profiles_file())] == ["second"]
+    assert plugin_env.cmd_delete_profile(bv) is None  # choice cancelled
+    bn.queue_response("choice", 5)
+    assert plugin_env.cmd_delete_profile(bv) is None  # out of range
+    bn.queue_response("choice", 0)
+    plugin_env.cmd_delete_profile(bv)
+    assert plugin_env.cmd_delete_profile(bv) is None
+    assert bn.MESSAGES[-1][1] == "No profiles are saved."
+
+
+@pytest.mark.parametrize("answer,fragment", [
+    ({"threshold": "high"}, "is not a number"),
+    ({"threshold": "1.5"}, "between 0 and 1"),
+    ({"threshold": "nan"}, "between 0 and 1"),
+    ({"recipe": "rot13"}, "unknown step"),
+    ({"name": ""}, "must not be empty"),
+])
+def test_save_profile_validation(plugin_env, answer, fragment):
+    save_answer(**answer)
+    assert plugin_env.cmd_save_profile(make_view()) is None
+    assert fragment in logged("error")[-1]
+    assert not os.path.exists(profiles_file())
+
+
+def test_save_profile_cancelled_and_without_user_directory(plugin_env):
+    assert plugin_env.cmd_save_profile(make_view()) is None
+    bn.USER_DIRECTORY = None
+    save_answer()
+    assert plugin_env.cmd_save_profile(make_view()) is None
+    assert "no user directory" in logged("error")[-1]
+    assert plugin_env.cmd_show_profiles(make_view()) is None
+
+
+def test_corrupt_profile_file_is_never_overwritten(plugin_env):
+    os.makedirs(os.path.dirname(profiles_file()))
+    with open(profiles_file(), "w", encoding="utf-8") as handle:
+        handle.write("{broken")
+    bv = make_view()
+    save_answer()
+    assert plugin_env.cmd_save_profile(bv) is None
+    assert plugin_env.cmd_show_profiles(bv) is None
+    assert plugin_env.cmd_delete_profile(bv) is None
+    assert plugin_env.cmd_export_profiles(bv) is None
+    with open(profiles_file(), encoding="utf-8") as handle:
+        assert handle.read() == "{broken"
+    assert len(logged("error")) == 4
+
+
+def test_import_and_export_profiles(plugin_env, tmp_path):
+    bv = make_view()
+    source = tmp_path / "incoming.json"
+    incoming = [DecoderProfile.from_recipe("a", "not"), DecoderProfile.from_recipe("b", "reverse")]
+    save_profiles(str(source), incoming)
+    save_profiles(profiles_file(), [DecoderProfile.from_recipe("A", RECIPE), DecoderProfile.from_recipe("c", "not")])
+    bn.queue_response("open_filename", str(source))
+    assert plugin_env.cmd_import_profiles(bv) == 2
+    assert [profile.name for profile in load_profiles(profiles_file())] == ["a", "c", "b"]
+    assert plugin_env.cmd_import_profiles(bv) is None  # dialog cancelled
+    bn.queue_response("open_filename", str(tmp_path / "missing.json"))
+    assert plugin_env.cmd_import_profiles(bv) is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("[]", encoding="utf-8")
+    bn.queue_response("open_filename", str(bad))
+    assert plugin_env.cmd_import_profiles(bv) is None
+    target = tmp_path / "out" / "exported.json"
+    bn.queue_response("save_filename", str(target))
+    assert plugin_env.cmd_export_profiles(bv) == 3
+    assert [profile.name for profile in load_profiles(str(target))] == ["a", "c", "b"]
+    assert plugin_env.cmd_export_profiles(bv) is None  # dialog cancelled
+    bn.queue_response("save_filename", str(tmp_path))  # a directory cannot be replaced by a file
+    assert plugin_env.cmd_export_profiles(bv) is None
+
+
+def test_list_steps_and_clear(plugin_env):
+    bv, decryptor, caller = make_calls()
+    bn.UI_ENABLED = True
+    markdown = plugin_env.cmd_list_steps(bv)
+    for name in step_names():
+        assert f"| {name.replace('_', chr(92) + '_')} |" in markdown
+    assert "key=hex:" in markdown and "alphabet=std" in markdown and 'pad="="' in markdown
+    assert "delta=0x9e3779b9" in markdown and "rounds=32" in markdown and "end=none" in markdown
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "Length argument (-1 = none, use the layout)": 1})
+    plugin_env.cmd_decode_calls(bv, decryptor)
+    assert plugin_env.cmd_clear(bv) == 4  # two data comments and two call-site comments
+    assert bv.comments == {} and caller.comments == {}
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def test_tasks_log_failures(plugin_env):
+    def work(task):
+        raise RuntimeError("kaboom")
+
+    task = plugin_env._start("failing", work)
+    assert "kaboom" in task.error and task.finished and task.outcome is None
+    assert any("failing failed" in line for line in logged("error"))
+    assert task.can_cancel and task.progress == "String Decoder: failing"
+    assert plugin_env._start("fine", lambda task: 42).outcome == 42
+
+
+def test_safe_wrapper_reports_exceptions(plugin_env):
+    def broken(bv):
+        raise ValueError("unexpected")
+
+    wrapped = plugin_env._safe(broken)
+    bn.UI_ENABLED = True
+    assert wrapped(make_view()) is None
+    assert "broken failed" in bn.MESSAGES[-1][1] and "unexpected" in bn.MESSAGES[-1][1]
+    assert wrapped.__name__ == "broken"
+
+
+def test_validity_callbacks(plugin_env):
+    bv = make_view()
+    assert plugin_env._valid_view(bv) and not plugin_env._valid_view(None)
+    assert plugin_env._valid_address(bv, 1) and not plugin_env._valid_address(bv, None)
+    assert plugin_env._valid_range(bv, 1, 2) and not plugin_env._valid_range(bv, 1, 0)
+    assert not plugin_env._valid_range(None, 1, 2)
+    assert plugin_env._valid_function(bv, object()) and not plugin_env._valid_function(bv, None)
+    assert plugin_env._text(None) == "" and plugin_env._text(b"\xff") == "�" and plugin_env._text(5) == "5"

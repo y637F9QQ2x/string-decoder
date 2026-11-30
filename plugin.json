@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "String Decoder",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Decrypt strings with built-in and custom ciphers",
+  "longdescription": "Decodes encrypted or encoded strings. Describe the decoder as a recipe - a chain of ciphers (XOR variants, RC4, AES ECB/CBC/CFB/OFB/CTR, ChaCha20/XChaCha20, Salsa20/XSalsa20, TEA, XTEA, XXTEA), encodings (Base64/32/58/62/85/91, Z85, hex, escapes, UTF-16), decompression (zlib, LZMA, bzip2, LZNT1) or a small safe per-byte program - and apply it to a selection, a string at an address, a string table, or every call of a string-decryption function (constant, stack-string, thunk and wrapper arguments, per-call keys such as $arg2). Results are scored for plausibility and written back as comments, tags, optional names and safe in-place patches, and shown inline in decompiled code. Brute-force commands search single-byte, combined and repeating multi-byte XOR keys, also jointly over all strings of a decryptor. Reports link to every string and call site; results can be exported to JSON or CSV and decoders saved as profiles.\n\nCommands are under Plugins > String Decoder. Quick start: brute-force one string or the strings of a decryptor, then run 'Decode all calls to this function' inside the decryptor (or 'Decode all calls to the called function' on a call of it).",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

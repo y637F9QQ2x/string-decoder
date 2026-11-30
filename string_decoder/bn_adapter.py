@@ -1,0 +1,1514 @@
+"""Binary Ninja glue for String Decoder.
+
+This is the only module besides ``plugin.py`` that imports ``binaryninja``.
+It reads encoded bytes and call arguments from a ``BinaryView``, hands them to
+the core, and writes results back: comments, optional call-site highlights,
+tags, symbols and in-place patches, plus metadata records of everything it
+annotated (so the annotations can be removed again), of the last results (for
+export) and of the decoded strings (for the inline string recognizer).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import threading
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+
+import binaryninja
+from binaryninja import HighlightStandardColor, RegisterValueType
+
+from .core.engine import DecodeOutcome, decode_bytes, encoded_length, make_outcome, patch_payload
+from .core.errors import DecoderError, ParseError
+from .core.extract import (
+    DEFAULT_MAX_LENGTH, MAX_STRING_BYTES, Extracted, effective_terminator, extract, window_offset, window_size,
+)
+from .core.pipeline import TransformPipeline
+from .core.refs import ArgRef, MemRef, Ref, format_ref
+from .core.report import DEFAULT_PREFIX, MAX_PREVIEW, comment_line, escape_text, merge_comment, strip_comment
+from .core.scoring import DEFAULT_THRESHOLD
+from .core.table import DECODED_SPLIT_KINDS, SPLIT_KINDS, entry_size, parse_entry, split_blob, split_terminated
+
+__all__ = [
+    "LOGGER_NAME",
+    "METADATA_KEY",
+    "RESULTS_KEY",
+    "DECODED_KEY",
+    "BINDINGS_KEY",
+    "INPUTS_KEY",
+    "TAG_TYPE",
+    "MAX_READ_BYTES",
+    "MAX_CALL_SITES",
+    "StringSource",
+    "CallOptions",
+    "TableSpec",
+    "Decoded",
+    "CallSite",
+    "ArgValue",
+    "ApplyOptions",
+    "ApplyResult",
+    "ClearResult",
+    "log",
+    "profiles_path",
+    "read_bytes",
+    "read_pointer",
+    "read_string",
+    "resolver",
+    "decode_range",
+    "decode_at",
+    "decode_selection_table",
+    "call_sites",
+    "argument_info",
+    "argument_value",
+    "stack_bytes",
+    "called_function",
+    "referenced_address",
+    "decode_call_sites",
+    "decode_table_calls",
+    "call_site_strings",
+    "apply_results",
+    "load_record",
+    "count_annotations",
+    "clear_annotations",
+    "clear_annotations_report",
+    "result_records",
+    "load_results",
+    "load_bindings",
+    "store_binding",
+    "load_inputs",
+    "store_inputs",
+    "decoded_string_at",
+]
+
+LOGGER_NAME = "String Decoder"
+METADATA_KEY = "string_decoder.annotations"
+RESULTS_KEY = "string_decoder.results"
+DECODED_KEY = "string_decoder.decoded"
+BINDINGS_KEY = "string_decoder.bindings"
+INPUTS_KEY = "string_decoder.inputs"
+TAG_TYPE = "Decoded string"
+TAG_ICON = "\U0001f513"
+PROFILES_DIRECTORY = "string-decoder"
+PROFILES_FILE = "profiles.json"
+MAX_READ_BYTES = 16 * 1024 * 1024
+MAX_CALL_SITES = 100_000
+MAX_RECORDED = 500_000
+MAX_STORED_RESULTS = 20_000
+MAX_STORED_OUTPUT = 64 * 1024
+MAX_DECODED_TEXT = 4096
+MAX_REANALYZE = 2000
+MAX_TABLE_BLOB = 1 << 20
+MAX_WRAPPER_DEPTH = 2
+MAX_THUNK_DEPTH = 4
+MAX_STACK_BYTES = 4096
+MAX_KEY_READ = 1 << 16
+PROGRESS_EVERY = 16
+_CONSTANT_TYPES = frozenset({
+    RegisterValueType.ConstantValue, RegisterValueType.ConstantPointerValue, RegisterValueType.ConstantDataValue,
+    RegisterValueType.ConstantDataZeroExtendValue, RegisterValueType.ConstantDataSignExtendValue,
+    RegisterValueType.ImportedAddressValue,
+})
+_CALL_OPERATIONS = frozenset({"MLIL_CALL", "MLIL_CALL_SSA", "MLIL_TAILCALL", "MLIL_TAILCALL_SSA", "MLIL_CALL_UNTYPED",
+                              "MLIL_TAILCALL_UNTYPED"})
+_CONST_OPERATIONS = frozenset({"MLIL_CONST", "MLIL_CONST_PTR"})
+_SYMBOL_CHARS = re.compile(r"[^A-Za-z0-9]+")
+
+Progress = Callable[[int, int], None]
+ShouldCancel = Callable[[], bool]
+
+
+def log(level: str, message: str) -> None:
+    """Log through Binary Ninja under the String Decoder logger name."""
+    writer = {
+        "debug": binaryninja.log_debug,
+        "info": binaryninja.log_info,
+        "warn": binaryninja.log_warn,
+        "error": binaryninja.log_error,
+    }.get(level, binaryninja.log_info)
+    writer(message, LOGGER_NAME)
+
+
+def profiles_path() -> Optional[str]:
+    """``<BN user directory>/string-decoder/profiles.json`` (None when BN reports no user directory)."""
+    try:
+        directory = binaryninja.user_directory()
+    except Exception:  # pragma: no cover - defensive: core not initialised
+        directory = None
+    if not directory:
+        return None
+    return os.path.join(directory, PROFILES_DIRECTORY, PROFILES_FILE)
+
+
+def _enum_name(value: Any) -> str:
+    return str(getattr(value, "name", value))
+
+
+# ---------------------------------------------------------------------------
+# reading
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class StringSource:
+    """How an encoded string is stored (see :mod:`.core.extract`)."""
+
+    layout: str = "cstring"
+    length: Optional[int] = None
+    max_length: int = DEFAULT_MAX_LENGTH
+    unit: int = 1
+    delta: int = 0
+
+
+@dataclass(frozen=True)
+class Decoded:
+    """A decode outcome plus where it came from.
+
+    ``outcome.address`` is the string location, ``data_address`` where its
+    encoded bytes start (after a length prefix), ``call_site``/``function``
+    the call that passed it, when there is one.
+    """
+
+    outcome: DecodeOutcome
+    data_address: Optional[int] = None
+    call_site: Optional[int] = None
+    function: Any = None
+    recipe: str = ""
+
+
+def _failed(address: Optional[int], message: str, source: bytes = b"") -> DecodeOutcome:
+    return DecodeOutcome(address, source, b"", 0.0, False, "", "binary", message)
+
+
+def read_bytes(bv: Any, address: int, length: int) -> bytes:
+    """Up to ``length`` bytes at ``address`` (capped at :data:`MAX_READ_BYTES`; short or empty when unmapped)."""
+    if length <= 0 or address < 0:
+        return b""
+    try:
+        data = bv.read(address, min(length, MAX_READ_BYTES))
+    except Exception:
+        return b""
+    return bytes(data) if data else b""
+
+
+def _pointer_size(bv: Any) -> int:
+    size = getattr(bv, "address_size", 8)
+    return size if size in (1, 2, 4, 8) and not isinstance(size, bool) else 8
+
+
+def _endian(bv: Any) -> str:
+    return "big" if _enum_name(getattr(bv, "endianness", "")).lower().startswith("big") else "little"
+
+
+def read_pointer(bv: Any, address: int) -> Optional[int]:
+    """The pointer-sized integer at ``address`` in the view's byte order, or None when unreadable."""
+    size = _pointer_size(bv)
+    data = read_bytes(bv, address, size)
+    if len(data) < size:
+        return None
+    return int.from_bytes(data, _endian(bv))  # type: ignore[arg-type]
+
+
+def _extract(buffer: bytes, source: StringSource) -> Extracted:
+    return extract(buffer, source.layout, length=source.length, max_length=source.max_length, unit=source.unit,
+                   delta=source.delta)
+
+
+def read_string(bv: Any, address: int, source: StringSource) -> Extracted:
+    """Locate the encoded string at ``address`` (raises :class:`ParseError`).
+
+    The returned ``offset`` counts from the start of the read window, which
+    is ``address + window_offset(layout)``.
+    """
+    size = window_size(source.layout, source.length, source.max_length)
+    start = address + window_offset(source.layout)
+    buffer = read_bytes(bv, start, size)
+    if not buffer:
+        raise ParseError(f"no readable bytes at 0x{max(start, 0):x}")
+    return _extract(buffer, source)
+
+
+def _truncation_warning(found: Extracted, source: StringSource) -> Tuple[str, ...]:
+    if found.complete:
+        return ()
+    return (f"no terminator within {source.max_length} bytes: the string may be truncated",)
+
+
+class _ArgsUnavailable:
+    def constant(self, index: int) -> Optional[int]:
+        raise ParseError(f"$arg{index} only has a value when strings are decoded at call sites")
+
+
+def resolver(bv: Any, args: Any = None) -> Callable[[Ref, Any], Any]:
+    """A placeholder resolver: ``$argN`` from ``args.constant(N)``, ``@ADDRESS:LENGTH`` read from ``bv``."""
+    source = args if args is not None else _ArgsUnavailable()
+
+    def number(value: Any, what: str) -> int:
+        if isinstance(value, ArgRef):
+            resolved = source.constant(value.index)
+            if resolved is None:
+                raise ParseError(f"{what} {value} is not a constant at this call")
+            return resolved
+        return value
+
+    def resolve(ref: Ref, param: Any) -> Any:
+        if isinstance(ref, ArgRef):
+            return number(ref, "argument")
+        if isinstance(ref, MemRef):
+            address = number(ref.address, "the address argument")
+            length = number(ref.length, "the length argument")
+            if not 1 <= length <= MAX_KEY_READ:
+                raise ParseError(f"{format_ref(ref)}: length {length} is outside 1..{MAX_KEY_READ}")
+            data = read_bytes(bv, address, length)
+            if len(data) < length:
+                raise ParseError(f"{format_ref(ref)}: only {len(data)} of {length} bytes at 0x{address:x} are readable")
+            return data
+        raise ParseError(f"cannot resolve {format_ref(ref)}")  # pragma: no cover - data[] is resolved by the step
+
+    return resolve
+
+
+def _bind(bv: Any, pipeline: TransformPipeline, args: Any = None) -> TransformPipeline:
+    if not pipeline.placeholders:
+        return pipeline
+    return pipeline.bind(resolver(bv, args))
+
+
+def decode_range(bv: Any, start: int, length: int, pipeline: TransformPipeline, *,
+                 threshold: float = DEFAULT_THRESHOLD, terminator: str = "none") -> Decoded:
+    """Decode the bytes ``[start, start + length)``."""
+    if length > MAX_READ_BYTES:
+        return Decoded(_failed(start, f"selection is larger than {MAX_READ_BYTES} bytes"), start)
+    data = read_bytes(bv, start, length)
+    if len(data) < length:
+        return Decoded(_failed(start, f"only {len(data)} of {length} bytes at 0x{start:x} are readable", data), start)
+    try:
+        bound = _bind(bv, pipeline)
+    except DecoderError as exc:
+        return Decoded(_failed(start, str(exc), data), start)
+    return Decoded(decode_bytes(bound, data, threshold=threshold, terminator=terminator, address=start), start)
+
+
+def decode_at(bv: Any, address: int, pipeline: TransformPipeline, source: StringSource, *,
+              threshold: float = DEFAULT_THRESHOLD, terminator: str = "none", args: Any = None) -> Decoded:
+    """Locate the string at ``address`` according to ``source`` and decode it.
+
+    The ``auto`` terminator becomes ``wnul`` for UTF-16 layouts; a string
+    that ran into ``max_length`` without a terminator gets a warning.
+    """
+    try:
+        found = read_string(bv, address, source)
+        bound = _bind(bv, pipeline, args)
+    except DecoderError as exc:
+        return Decoded(_failed(address, str(exc)))
+    outcome = decode_bytes(bound, found.data, threshold=threshold,
+                           terminator=effective_terminator(terminator, source.layout), address=address,
+                           warnings=_truncation_warning(found, source))
+    return Decoded(outcome, address + window_offset(source.layout) + found.offset)
+
+
+# ---------------------------------------------------------------------------
+# tables
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TableSpec:
+    """A string table: ``kind`` from :data:`~.core.table.TABLE_KINDS` at ``base``.
+
+    ``blob`` is the base address that ``offset_len`` offsets count from
+    (``base`` when None); ``stride`` the record size of ``stride`` tables;
+    ``length_size`` the size of the length field of record tables.
+    """
+
+    base: int
+    kind: str = "pointers"
+    stride: int = 0
+    length_size: int = 4
+    blob: Optional[int] = None
+
+
+def _entry_strings(bv: Any, spec: TableSpec, buffer: bytes, origin: int, source: StringSource, pipeline: Any,
+                   threshold: float, terminator: str) -> List[Decoded]:
+    """Decode every entry of a table whose bytes are ``buffer`` (read from ``origin``)."""
+    results: List[Decoded] = []
+    if spec.kind in DECODED_SPLIT_KINDS:
+        for offset, item in _decoded_entries(buffer, spec.kind, pipeline, threshold, origin, keep_empty=False):
+            results.append(Decoded(item, origin + offset))
+        return results
+    if spec.kind in SPLIT_KINDS:
+        cut = "wnul" if spec.kind == "wnul" and terminator == "auto" else terminator
+        for offset, data in split_blob(buffer, spec.kind, spec.stride):
+            outcome = decode_bytes(pipeline, data, threshold=threshold, terminator=cut, address=origin + offset)
+            results.append(Decoded(outcome, origin + offset))
+        return results
+    pointer_size = _pointer_size(bv)
+    size = entry_size(spec.kind, pointer_size, spec.length_size)
+    for offset in range(0, len(buffer) - size + 1, size):
+        results.append(_record_string(bv, spec, buffer[offset:offset + size], source, pipeline, threshold, terminator))
+    return results
+
+
+def _decoded_entries(buffer: bytes, kind: str, pipeline: Any, threshold: float, origin: int,
+                     keep_empty: bool) -> List[Tuple[int, DecodeOutcome]]:
+    """Decode a whole blob with a byte-wise pipeline, then split the decoded text at its (decoded) NULs."""
+    if pipeline.alignment != 1:
+        raise ParseError("splitting at encrypted separators needs a byte-wise recipe (one where decoded byte i "
+                         "comes from encoded byte i)")
+    full = pipeline.apply(buffer)
+    width = 2 if kind == "wnul_decoded" else 1
+    entries = []
+    for offset, plain in split_terminated(full, width, keep_empty=keep_empty):
+        end = offset + len(plain)
+        found = width if full[end:end + width] == b"\x00" * width else 0
+        entries.append((offset, make_outcome(buffer[offset:end + found], plain, threshold=threshold,
+                                             address=origin + offset, full_output=full[offset:end + found],
+                                             terminator_width=found, alignment=1)))
+    return entries
+
+
+def _record_string(bv: Any, spec: TableSpec, entry: bytes, source: StringSource, pipeline: Any, threshold: float,
+                   terminator: str) -> Decoded:
+    pointer, length = parse_entry(entry, spec.kind, _pointer_size(bv), spec.length_size, _endian(bv))
+    if spec.kind == "offset_len":
+        pointer = (spec.base if spec.blob is None else spec.blob) + pointer
+    if length < 0:
+        return decode_at(bv, pointer, pipeline, source, threshold=threshold, terminator=terminator)
+    if not 1 <= length <= MAX_STRING_BYTES:
+        return Decoded(_failed(pointer, f"table entry length {length} is outside 1..{MAX_STRING_BYTES}"))
+    return decode_at(bv, pointer, pipeline, StringSource("fixed", length, max(length, source.max_length)),
+                     threshold=threshold, terminator=terminator)
+
+
+def decode_selection_table(bv: Any, start: int, length: int, pipeline: TransformPipeline, spec_kind: str, *,
+                           stride: int = 0, length_size: int = 4, source: StringSource = StringSource(),
+                           threshold: float = DEFAULT_THRESHOLD, terminator: str = "auto") -> List[Decoded]:
+    """Decode every string in a selected table: a NUL/UTF-16-separated blob, records or a pointer array."""
+    data = read_bytes(bv, start, min(length, MAX_TABLE_BLOB))
+    if len(data) < min(length, MAX_TABLE_BLOB):
+        return [Decoded(_failed(start, f"only {len(data)} of {length} bytes at 0x{start:x} are readable"), start)]
+    try:
+        bound = _bind(bv, pipeline)
+        spec = TableSpec(start, spec_kind, stride, length_size)
+        return _entry_strings(bv, spec, data, start, source, bound, threshold, terminator)
+    except DecoderError as exc:
+        return [Decoded(_failed(start, str(exc)), start)]
+
+
+# ---------------------------------------------------------------------------
+# call sites and arguments
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CallSite:
+    """A call of the decryptor.
+
+    For a call that reaches it through a wrapper function, ``function`` and
+    ``address`` are the outer call (of the wrapper) and ``inner`` is the call
+    inside the wrapper; ``via`` names the thunks and wrappers in between.
+    """
+
+    function: Any
+    address: int
+    inner: Optional["CallSite"] = None
+    via: str = ""
+
+
+@dataclass(frozen=True)
+class ArgValue:
+    """What is known about a call argument: a constant, a stack address or a parameter of the caller."""
+
+    kind: str  # "const", "stack", "param" or "unknown"
+    value: int = 0
+
+
+_UNKNOWN = ArgValue("unknown")
+
+
+def _name(func: Any) -> str:
+    name = getattr(func, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    start = getattr(func, "start", None)
+    return f"sub_{start:x}" if isinstance(start, int) else "?"
+
+
+def _is_thunk(func: Any) -> bool:
+    try:
+        return bool(getattr(func, "is_thunk", False))
+    except Exception:
+        return False
+
+
+def call_sites(bv: Any, func: Any, follow_thunks: bool = True) -> List[CallSite]:
+    """Calls of ``func``, sorted by address (at most :data:`MAX_CALL_SITES`).
+
+    With ``follow_thunks`` a caller that is a thunk (a function that only jumps
+    to ``func``) is replaced by the callers of the thunk, recursively.
+    """
+    sites: Dict[int, CallSite] = {}
+    pending: List[Tuple[int, str, int]] = [(func.start, "", 0)]
+    visited: Set[int] = set()
+    while pending:
+        target, via, depth = pending.pop(0)
+        if target in visited:
+            continue
+        visited.add(target)
+        try:
+            refs = list(bv.get_callers(target))
+        except Exception:  # pragma: no cover - defensive: analysis backend failure
+            refs = []
+        for ref in refs:
+            caller = getattr(ref, "function", None)
+            address = getattr(ref, "address", None)
+            if caller is None or isinstance(address, bool) or not isinstance(address, int):
+                continue
+            if follow_thunks and depth < MAX_THUNK_DEPTH and _is_thunk(caller) and caller.start != func.start:
+                pending.append((caller.start, f"{via}thunk {_name(caller)}; ", depth + 1))
+                continue
+            sites.setdefault(address, CallSite(caller, address, None, via.rstrip("; ")))
+            if len(sites) >= MAX_CALL_SITES:
+                log("warn", f"more than {MAX_CALL_SITES} call sites; only the first are decoded")
+                return [sites[key] for key in sorted(sites)]
+    return [sites[address] for address in sorted(sites)]
+
+
+def _address_mask(bv: Any) -> int:
+    return (1 << (8 * _pointer_size(bv))) - 1
+
+
+def _register_value(value: Any, mask: int) -> ArgValue:
+    kind = getattr(value, "type", None)
+    number = getattr(value, "value", None)
+    if isinstance(number, bool) or not isinstance(number, int):
+        return _UNKNOWN
+    if kind in _CONSTANT_TYPES:
+        return ArgValue("const", number & mask)
+    if kind == RegisterValueType.StackFrameOffset:
+        return ArgValue("stack", number)
+    return _UNKNOWN
+
+
+def _possible_value(values: Any, mask: int) -> ArgValue:
+    kind = getattr(values, "type", None)
+    if kind == RegisterValueType.InSetOfValues:
+        members = getattr(values, "values", None)
+        if isinstance(members, (set, frozenset, list, tuple)) and len(members) == 1:
+            (member,) = tuple(members)
+            if isinstance(member, int) and not isinstance(member, bool):
+                return ArgValue("const", member & mask)
+        return _UNKNOWN
+    return _register_value(values, mask)
+
+
+def _mlil_call(site: CallSite) -> Any:
+    try:
+        llil = site.function.get_low_level_il_at(site.address)
+        instruction = getattr(llil, "mlil", None) if llil is not None else None
+    except Exception:
+        return None
+    if instruction is None or _enum_name(getattr(instruction, "operation", "")) not in _CALL_OPERATIONS:
+        return None
+    return instruction
+
+
+def _mlil_argument(site: CallSite, index: int, mask: int) -> ArgValue:
+    call = _mlil_call(site)
+    if call is None:
+        return _UNKNOWN
+    try:
+        params = list(call.params)
+        if not 0 <= index < len(params):
+            return _UNKNOWN
+        param = params[index]
+        operation = _enum_name(getattr(param, "operation", ""))
+        if operation in _CONST_OPERATIONS:
+            constant = getattr(param, "constant", None)
+            if isinstance(constant, int) and not isinstance(constant, bool):
+                return ArgValue("const", constant & mask)
+        if operation == "MLIL_ADDRESS_OF":
+            variable = getattr(param, "src", None)
+            if _enum_name(getattr(variable, "source_type", "")) == "StackVariableSourceType":
+                return ArgValue("stack", variable.storage)
+        if operation == "MLIL_VAR":
+            variable = getattr(param, "src", None)
+            parameters = list(getattr(site.function, "parameter_vars", None) or [])
+            if variable is not None and variable in parameters:
+                return ArgValue("param", parameters.index(variable))
+        for source in (getattr(param, "value", None), getattr(param, "possible_values", None)):
+            found = _possible_value(source, mask)
+            if found.kind != "unknown":
+                return found
+    except Exception:
+        return _UNKNOWN
+    return _UNKNOWN
+
+
+def _direct_argument(site: CallSite, index: int, mask: int) -> ArgValue:
+    try:
+        found = _register_value(site.function.get_parameter_at(site.address, None, index), mask)
+    except Exception:
+        found = _UNKNOWN
+    if found.kind != "unknown":
+        return found
+    return _mlil_argument(site, index, mask)
+
+
+def argument_info(site: CallSite, index: int, mask: int = (1 << 64) - 1) -> ArgValue:
+    """What is known about argument ``index`` (0 = first) of the decryptor at ``site``.
+
+    ``get_parameter_at`` is asked first (constants, constant data, imported
+    addresses, stack frame offsets); then the MLIL call instruction (constant
+    and address-of operands, a single possible value, a parameter of the
+    caller).  Through a wrapper, a parameter of the wrapper is looked up at
+    the outer call.
+    """
+    if site.inner is None:
+        return _direct_argument(site, index, mask)
+    inner = argument_info(site.inner, index, mask)
+    if inner.kind == "param":
+        return _direct_argument(CallSite(site.function, site.address), inner.value, mask)
+    return inner
+
+
+def argument_value(site: CallSite, index: int, mask: int = (1 << 64) - 1) -> Optional[int]:
+    """The constant value of argument ``index`` at a call site, or None when it is not a constant."""
+    found = argument_info(site, index, mask)
+    return found.value if found.kind == "const" else None
+
+
+def _expand_wrappers(bv: Any, sites: List[CallSite], pointer_index: int, mask: int, depth: int = 0) -> List[CallSite]:
+    """Replace calls inside wrapper functions (that pass their own parameter on) by the calls of the wrappers."""
+    expanded: List[CallSite] = []
+    for site in sites:
+        info = argument_info(site, pointer_index, mask)
+        if info.kind != "param" or depth >= MAX_WRAPPER_DEPTH:
+            expanded.append(site)
+            continue
+        outer = call_sites(bv, site.function)
+        if not outer:
+            expanded.append(site)
+            continue
+        wrapped = [CallSite(item.function, item.address, site,
+                            "; ".join(part for part in (item.via, f"wrapper {_name(site.function)}") if part))
+                   for item in outer]
+        expanded.extend(_expand_wrappers(bv, wrapped, pointer_index, mask, depth + 1))
+    expanded.sort(key=lambda item: item.address)
+    return expanded
+
+
+def called_function(bv: Any, address: int) -> Any:
+    """The function called by the call instruction at ``address`` (None when there is no direct call)."""
+    try:
+        targets = list(bv.get_callees(address))
+    except Exception:
+        targets = []
+    for target in targets:
+        func = bv.get_function_at(target)
+        if func is not None:
+            return func
+    return None
+
+
+def referenced_address(bv: Any, address: int) -> Optional[int]:
+    """The data address that the instruction or pointer variable at ``address`` refers to, if exactly one."""
+    try:
+        if bv.get_functions_containing(address):
+            refs = sorted(set(bv.get_data_refs_from(address)))
+            readable = [ref for ref in refs if read_bytes(bv, ref, 1)]
+            return readable[0] if len(readable) == 1 else None
+        variable = bv.get_data_var_at(address)
+    except Exception:
+        return None
+    var_type = getattr(variable, "type", None)
+    if variable is None or _enum_name(getattr(var_type, "type_class", "")) != "PointerTypeClass":
+        return None
+    if getattr(variable, "address", address) != address:
+        return None
+    target = read_pointer(bv, address)
+    return target if target is not None and read_bytes(bv, target, 1) else None
+
+
+def _instructions_before(function: Any, call: Any) -> Iterator[Any]:
+    """MLIL instructions that run before ``call``: its basic block up to the call, then dominating blocks."""
+    block = getattr(call, "il_basic_block", None)
+    if block is None:
+        return
+    own = getattr(block, "start", None)
+    # dominators may include the block itself (as a new wrapper object): compare by start index
+    blocks = [item for item in (getattr(block, "dominators", None) or []) if getattr(item, "start", None) != own]
+    blocks.sort(key=lambda item: getattr(item, "start", 0))
+    for item in blocks:
+        yield from item
+    for instruction in block:
+        if getattr(instruction, "instr_index", 0) >= getattr(call, "instr_index", 0):
+            break
+        yield instruction
+
+
+def _constant_of(expression: Any) -> Optional[int]:
+    if _enum_name(getattr(expression, "operation", "")) in _CONST_OPERATIONS:
+        value = getattr(expression, "constant", None)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return None
+
+
+def stack_bytes(site: CallSite, offset: int, limit: int = MAX_STACK_BYTES, endian: str = "little") -> bytes:
+    """Bytes stored by constant MLIL stores into the stack buffer at ``offset`` before the call (stack strings).
+
+    Stores to stack variables (whole or a field) and to stack addresses that
+    run before the call are replayed in order; the result is the contiguous
+    run of known bytes from ``offset`` (at most ``limit``).
+    """
+    call = _mlil_call(site)
+    if call is None:
+        return b""
+    known: Dict[int, int] = {}
+    try:
+        for instruction in _instructions_before(site.function, call):
+            operation = _enum_name(getattr(instruction, "operation", ""))
+            size = getattr(instruction, "size", 0)
+            if not isinstance(size, int) or not 1 <= size <= 16:
+                continue
+            if operation in ("MLIL_SET_VAR", "MLIL_SET_VAR_FIELD"):
+                target = getattr(instruction, "dest", None)
+                if _enum_name(getattr(target, "source_type", "")) != "StackVariableSourceType":
+                    continue
+                position = target.storage + (getattr(instruction, "offset", 0) if operation == "MLIL_SET_VAR_FIELD" else 0)
+            elif operation == "MLIL_STORE":
+                where = _register_value(getattr(getattr(instruction, "dest", None), "value", None), (1 << 64) - 1)
+                if where.kind != "stack":
+                    continue
+                position = where.value
+            else:
+                continue
+            value = _constant_of(getattr(instruction, "src", None))
+            if value is None:
+                continue
+            for index, byte in enumerate((value & ((1 << (8 * size)) - 1)).to_bytes(size, endian)):  # type: ignore[arg-type]
+                known[position + index] = byte
+    except Exception:
+        return b""
+    out = bytearray()
+    while offset + len(out) in known and len(out) < limit:
+        out.append(known[offset + len(out)])
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# call-site decoding
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CallOptions:
+    """How the decryptor's arguments lead to the encoded string.
+
+    ``length_unit`` multiplies a length argument (2 for ``wchar_t`` counts) and
+    ``length_delta`` is added to it.  ``indirect`` is ``none`` (the argument is
+    the string address), ``pointer`` (the address of a pointer to the string)
+    or ``ptr_len`` (the address of a ``{pointer, pointer-sized length}``
+    record).
+    """
+
+    pointer_index: int = 0
+    length_index: Optional[int] = None
+    length_unit: int = 1
+    length_delta: int = 0
+    indirect: str = "none"
+    follow_thunks: bool = True
+    follow_wrappers: bool = True
+
+
+class _SiteArgs:
+    """Constant arguments at one call site, for ``$argN`` placeholders (cached)."""
+
+    def __init__(self, site: CallSite, mask: int) -> None:
+        self._site = site
+        self._mask = mask
+        self._cache: Dict[int, Optional[int]] = {}
+
+    def constant(self, index: int) -> Optional[int]:
+        if index not in self._cache:
+            self._cache[index] = argument_value(self._site, index, self._mask)
+        return self._cache[index]
+
+
+def _resolve_string(bv: Any, site: CallSite, options: CallOptions, source: StringSource,
+                    mask: int) -> Tuple[Optional[int], Optional[bytes], StringSource, Optional[str]]:
+    """``(address, stack bytes, source, error)`` of the string passed at ``site``."""
+    pointer = argument_info(site, options.pointer_index, mask)
+    stack: Optional[bytes] = None
+    address: Optional[int] = None
+    if pointer.kind == "const":
+        address = pointer.value
+    elif pointer.kind == "stack" and options.indirect == "none":
+        stack = stack_bytes(site, pointer.value, endian=_endian(bv))
+        if not stack:
+            return None, None, source, (f"argument {options.pointer_index} points to the stack at 0x{site.address:x}, "
+                                        "but no constant stores to it were found")
+    else:
+        detail = "a parameter of the caller" if pointer.kind == "param" else "not a constant"
+        return None, None, source, f"argument {options.pointer_index} is {detail} at 0x{site.address:x}"
+    record_length: Optional[int] = None
+    if address is not None and options.indirect != "none":
+        table = address
+        address = read_pointer(bv, table)
+        if address is None:
+            return None, None, source, f"no readable pointer at 0x{table:x} (argument {options.pointer_index})"
+        if options.indirect == "ptr_len":
+            record_length = read_pointer(bv, table + _pointer_size(bv))
+            if record_length is None:
+                return address, None, source, f"no readable length after the pointer at 0x{table:x}"
+    if options.length_index is not None:
+        length = argument_value(site, options.length_index, mask)
+        if length is None:
+            return address, None, source, f"length argument {options.length_index} is not a constant at 0x{site.address:x}"
+        record_length = length
+    if record_length is not None:
+        total = record_length * options.length_unit + options.length_delta
+        if not 1 <= total <= source.max_length:
+            shown = str(record_length) if total == record_length else f"{record_length} ({total} bytes)"
+            return address, None, source, (f"length argument {options.length_index} is {shown}, outside "
+                                           f"1..{source.max_length} at 0x{site.address:x}")
+        source = StringSource("fixed", total, source.max_length)
+    return address, stack, source, None
+
+
+def _site_result(outcome: DecodeOutcome, data_address: Optional[int], site: CallSite, recipe: str) -> Decoded:
+    if site.via:
+        outcome = replace(outcome, warnings=outcome.warnings + (f"called through {site.via}",))
+    return Decoded(outcome, data_address, site.address, site.function, recipe)
+
+
+def _site_binding(bv: Any, pipeline: TransformPipeline, site: CallSite, mask: int,
+                  cache: Dict[Tuple[Any, ...], TransformPipeline]) -> Tuple[Tuple[Any, ...], TransformPipeline]:
+    """``(resolved placeholder values, pipeline bound with them)`` at ``site``.
+
+    The values identify the bound pipeline: sites that resolve to the same
+    values share one pipeline from ``cache`` (and whatever was decoded with
+    it); a pipeline without placeholders has the key ``()``.
+    """
+    if not pipeline.placeholders:
+        return (), pipeline
+    args = _SiteArgs(site, mask)
+    resolve = resolver(bv, args)
+    values = []
+    for ref in pipeline.placeholders:
+        values.append(resolve(ref, None))
+    key = tuple(value if isinstance(value, int) else bytes(value) for value in values)
+    if key not in cache:
+        cache[key] = pipeline.bind(resolve)
+    return key, cache[key]
+
+
+def _bound_pipeline(bv: Any, pipeline: TransformPipeline, site: CallSite, mask: int,
+                    cache: Dict[Tuple[Any, ...], TransformPipeline]) -> TransformPipeline:
+    """``pipeline`` with its placeholders resolved at ``site`` (cached by the resolved values)."""
+    return _site_binding(bv, pipeline, site, mask, cache)[1]
+
+
+def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointer_index: int = 0,
+                      length_index: Optional[int] = None, source: StringSource = StringSource(),
+                      threshold: float = DEFAULT_THRESHOLD, terminator: str = "none",
+                      progress: Optional[Progress] = None, should_cancel: Optional[ShouldCancel] = None,
+                      options: Optional[CallOptions] = None, recipe: str = "") -> Tuple[List[Decoded], bool]:
+    """Decode the string passed to every call of ``func``.
+
+    The pointer comes from argument ``pointer_index``; the length from
+    argument ``length_index`` when given (as a ``fixed`` string), otherwise the
+    string is located with ``source``.  ``options`` (which overrides the two
+    index arguments) adds length units, indirection and the following of
+    thunks and wrappers.  ``$argN`` and ``@...`` placeholders in the pipeline
+    are resolved per call.  Returns ``(results, cancelled)``.
+    """
+    if options is None:
+        options = CallOptions(pointer_index, length_index)
+    mask = _address_mask(bv)
+    sites = call_sites(bv, func, options.follow_thunks)
+    if options.follow_wrappers:
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask)
+    results: List[Decoded] = []
+    cache: Dict[Tuple[Any, ...], TransformPipeline] = {}
+    for number, site in enumerate(sites):
+        if should_cancel is not None and should_cancel():
+            return results, True
+        if progress is not None and number % PROGRESS_EVERY == 0:
+            progress(number, len(sites))
+        address, stack, site_source, error = _resolve_string(bv, site, options, source, mask)
+        if error is not None:
+            results.append(_site_result(_failed(address, error), address, site, recipe))
+            continue
+        try:
+            bound = _bound_pipeline(bv, pipeline, site, mask, cache)
+        except DecoderError as exc:
+            results.append(_site_result(_failed(address, str(exc)), address, site, recipe))
+            continue
+        if stack is not None:
+            try:
+                found = _extract(stack, site_source)
+            except ParseError as exc:
+                results.append(_site_result(_failed(None, f"stack string: {exc}", stack), None, site, recipe))
+                continue
+            outcome = decode_bytes(bound, found.data, threshold=threshold,
+                                   terminator=effective_terminator(terminator, site_source.layout),
+                                   warnings=("encoded bytes were rebuilt from stores to the stack",))
+            results.append(_site_result(outcome, None, site, recipe))
+            continue
+        decoded = decode_at(bv, address, bound, site_source, threshold=threshold, terminator=terminator)
+        results.append(_site_result(decoded.outcome, decoded.data_address, site, recipe))
+    if progress is not None:
+        progress(len(sites), len(sites))
+    return results, False
+
+
+def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: TableSpec, *, index_index: int = 0,
+                       source: StringSource = StringSource(), threshold: float = DEFAULT_THRESHOLD,
+                       terminator: str = "none", progress: Optional[Progress] = None,
+                       should_cancel: Optional[ShouldCancel] = None, recipe: str = "",
+                       follow_thunks: bool = True) -> Tuple[List[Decoded], bool]:
+    """Decode index-based decryptor calls such as ``get_string(17)``: argument ``index_index`` selects the entry."""
+    mask = _address_mask(bv)
+    sites = call_sites(bv, func, follow_thunks)
+    results: List[Decoded] = []
+    blob: Optional[List[Tuple[int, bytes]]] = None
+    # a table decoded as one blob, per resolved key: sites with the same $arg/@ values share the decoded strings
+    pipelines: Dict[Tuple[Any, ...], TransformPipeline] = {}
+    decoded_blobs: Dict[Tuple[Any, ...], List[Tuple[int, DecodeOutcome]]] = {}
+    pointer_size = _pointer_size(bv)
+    for number, site in enumerate(sites):
+        if should_cancel is not None and should_cancel():
+            return results, True
+        if progress is not None and number % PROGRESS_EVERY == 0:
+            progress(number, len(sites))
+        index = argument_value(site, index_index, mask)
+        if index is None:
+            results.append(_site_result(_failed(None, f"index argument {index_index} is not a constant at "
+                                                      f"0x{site.address:x}"), None, site, recipe))
+            continue
+        try:
+            key, bound = _site_binding(bv, pipeline, site, mask, pipelines)
+            if table.kind in DECODED_SPLIT_KINDS:
+                if key not in decoded_blobs:
+                    decoded_blobs[key] = _decoded_entries(read_bytes(bv, table.base, MAX_TABLE_BLOB), table.kind,
+                                                          bound, threshold, table.base, keep_empty=True)
+                entries = decoded_blobs[key]
+                if index >= len(entries):
+                    raise ParseError(f"index {index} is past the {len(entries)} strings of the table")
+                offset, outcome = entries[index]
+                results.append(_site_result(outcome, table.base + offset, site, recipe))
+                continue
+            if table.kind in ("nul", "wnul"):
+                if blob is None:
+                    blob = split_terminated(read_bytes(bv, table.base, MAX_TABLE_BLOB), 2 if table.kind == "wnul" else 1,
+                                            keep_empty=True)
+                if index >= len(blob):
+                    raise ParseError(f"index {index} is past the {len(blob)} strings of the table")
+                offset, data = blob[index]
+                cut = "wnul" if table.kind == "wnul" and terminator == "auto" else terminator
+                outcome = decode_bytes(bound, data, threshold=threshold, terminator=cut, address=table.base + offset)
+                results.append(_site_result(outcome, table.base + offset, site, recipe))
+                continue
+            size = entry_size(table.kind, pointer_size, table.length_size, table.stride)
+            where = table.base + index * size
+            if table.kind == "stride":
+                decoded = decode_at(bv, where, bound, StringSource("fixed", size, max(size, source.max_length)),
+                                    threshold=threshold, terminator=terminator)
+            else:
+                entry = read_bytes(bv, where, size)
+                if len(entry) < size:
+                    raise ParseError(f"table entry {index} at 0x{where:x} is not readable")
+                decoded = _record_string(bv, table, entry, source, bound, threshold, terminator)
+        except DecoderError as exc:
+            results.append(_site_result(_failed(None, f"table entry {index}: {exc}"), None, site, recipe))
+            continue
+        results.append(_site_result(decoded.outcome, decoded.data_address, site, recipe))
+    if progress is not None:
+        progress(len(sites), len(sites))
+    return results, False
+
+
+def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSource) -> Tuple[List[bytes], int]:
+    """The encoded strings passed to every call of ``func`` (for joint brute force) and the number of calls."""
+    mask = _address_mask(bv)
+    sites = call_sites(bv, func, options.follow_thunks)
+    if options.follow_wrappers:
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask)
+    strings: List[bytes] = []
+    seen: Set[bytes] = set()
+    for site in sites:
+        address, stack, site_source, error = _resolve_string(bv, site, options, source, mask)
+        if error is not None:
+            continue
+        try:
+            found = _extract(stack, site_source) if stack is not None else read_string(bv, address, site_source)
+        except ParseError:
+            continue
+        if found.data and found.data not in seen:
+            seen.add(found.data)
+            strings.append(found.data)
+    return strings, len(sites)
+
+
+# ---------------------------------------------------------------------------
+# writing results back
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ApplyOptions:
+    """What to write.  ``preview`` writes nothing at all; ``only_plausible`` skips results at or below the threshold."""
+
+    comment: bool = True
+    only_plausible: bool = True
+    highlight: bool = False
+    patch: bool = False
+    prefix: str = DEFAULT_PREFIX
+    comment_length: int = MAX_PREVIEW
+    tags: bool = False
+    name_strings: bool = False
+    skip_truncated: bool = False
+    preview: bool = False
+    inline_strings: bool = True
+
+
+@dataclass
+class ApplyResult:
+    """What :func:`apply_results` did; ``statuses`` has one entry per result."""
+
+    comments: int = 0
+    string_comments: int = 0
+    call_comments: int = 0
+    highlights: int = 0
+    patched: int = 0
+    tags: int = 0
+    symbols: int = 0
+    skipped: int = 0
+    below_threshold: int = 0
+    errors: int = 0
+    truncated: int = 0
+    failures: List[str] = field(default_factory=list)
+    statuses: List[str] = field(default_factory=list)
+    patched_ranges: List[Tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass
+class _Record:
+    data: Set[int] = field(default_factory=set)
+    code: Set[Tuple[int, int]] = field(default_factory=set)
+    highlights: Set[Tuple[int, int]] = field(default_factory=set)
+    data_tags: Set[int] = field(default_factory=set)
+    code_tags: Set[Tuple[int, int]] = field(default_factory=set)
+    symbols: Set[int] = field(default_factory=set)
+    types: Set[int] = field(default_factory=set)
+
+    def to_metadata(self) -> Dict[str, Any]:
+        return {
+            "data": sorted(self.data),
+            "code": [list(pair) for pair in sorted(self.code)],
+            "highlights": [list(pair) for pair in sorted(self.highlights)],
+            "data_tags": sorted(self.data_tags),
+            "code_tags": [list(pair) for pair in sorted(self.code_tags)],
+            "symbols": sorted(self.symbols),
+            "types": sorted(self.types),
+        }
+
+    def size(self) -> int:
+        return (len(self.data) + len(self.code) + len(self.highlights) + len(self.data_tags) + len(self.code_tags)
+                + len(self.symbols) + len(self.types))
+
+
+def _ints(value: Any) -> List[int]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value[:MAX_RECORDED] if isinstance(item, int) and not isinstance(item, bool) and item >= 0]
+
+
+def _pairs(value: Any) -> List[Tuple[int, int]]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    pairs = []
+    for item in value[:MAX_RECORDED]:
+        numbers = _ints(item)
+        if isinstance(item, (list, tuple)) and len(item) == 2 and len(numbers) == 2:
+            pairs.append((numbers[0], numbers[1]))
+    return pairs
+
+
+def _query(bv: Any, key: str) -> Any:
+    try:
+        return bv.query_metadata(key)
+    except Exception:
+        return None
+
+
+def load_record(bv: Any) -> _Record:
+    """What String Decoder annotated in ``bv`` (an empty record when nothing or garbage is stored)."""
+    stored = _query(bv, METADATA_KEY)
+    if not isinstance(stored, dict):
+        return _Record()
+    return _Record(set(_ints(stored.get("data"))), set(_pairs(stored.get("code"))),
+                   set(_pairs(stored.get("highlights"))), set(_ints(stored.get("data_tags"))),
+                   set(_pairs(stored.get("code_tags"))), set(_ints(stored.get("symbols"))),
+                   set(_ints(stored.get("types"))))
+
+
+@contextlib.contextmanager
+def _transaction(bv: Any) -> Iterator[None]:
+    begin = getattr(bv, "undoable_transaction", None)
+    if callable(begin):
+        with begin():
+            yield
+    else:  # pragma: no cover - very old Binary Ninja versions
+        yield
+
+
+def _merge_comment(getter: Callable[[int], str], setter: Callable[[int, str], None], address: int,
+                   line: str, prefix: str) -> None:
+    setter(address, merge_comment(getter(address) or "", line, prefix))
+
+
+def _strip_comment(getter: Callable[[int], str], setter: Callable[[int, str], None], address: int,
+                   prefix: str) -> bool:
+    existing = getter(address) or ""
+    stripped = strip_comment(existing, prefix)
+    if stripped == existing:
+        return False
+    setter(address, stripped)
+    return True
+
+
+def _patch(bv: Any, item: Decoded) -> Tuple[Optional[Tuple[int, int]], str]:
+    """Write the decoded bytes over the encoded ones; returns the patched range or why nothing was written."""
+    if item.data_address is None:
+        return None, "the encoded bytes are not in the binary"
+    payload, reason = patch_payload(item.outcome)
+    if payload is None:
+        return None, reason
+    written = bv.write(item.data_address, payload)
+    if written != len(payload):
+        return None, f"only {written} of {len(payload)} bytes could be written"
+    return (item.data_address, item.data_address + len(payload)), reason
+
+
+def _ensure_tag_type(bv: Any) -> None:
+    try:
+        if bv.get_tag_type(TAG_TYPE) is None:
+            bv.create_tag_type(TAG_TYPE, TAG_ICON)
+    except Exception as exc:  # pragma: no cover - defensive: tag backend failure
+        log("warn", f"could not create the {TAG_TYPE!r} tag type: {exc}")
+
+
+def _symbol_name(bv: Any, text: str, address: int) -> str:
+    words = _SYMBOL_CHARS.sub("_", text).strip("_")[:40].rstrip("_")
+    name = f"str_{words}" if words else f"str_{address:x}"
+    try:
+        taken = bool(bv.get_symbols_by_name(name))
+    except Exception:
+        taken = False
+    return f"{name}_{address:x}" if taken else name
+
+
+def _name_string(bv: Any, item: Decoded, patched: bool, record: _Record) -> bool:
+    """Define a ``str_...`` symbol and a sized data variable at the string (never over a user's names or types)."""
+    outcome = item.outcome
+    address = outcome.address
+    if address is None:
+        return False
+    existing = bv.get_symbol_at(address)
+    named = False
+    if existing is None or getattr(existing, "auto", True):
+        symbol = binaryninja.Symbol(binaryninja.SymbolType.DataSymbol, address,
+                                    _symbol_name(bv, outcome.text, address))
+        bv.define_user_symbol(symbol)
+        record.symbols.add(address)
+        named = True
+    variable = bv.get_data_var_at(address)
+    if item.data_address == address and (variable is None or getattr(variable, "auto_discovered", True)):
+        # only the bytes of this string: the encoded source often runs on into the strings that follow it
+        size = max(1, encoded_length(outcome))
+        if patched and outcome.encoding.startswith("utf-16"):
+            var_type = binaryninja.Type.array(binaryninja.Type.wide_char(2), max(1, size // 2))
+        elif patched:
+            var_type = binaryninja.Type.array(binaryninja.Type.char(), size)
+        else:
+            var_type = binaryninja.Type.array(binaryninja.Type.int(1, False), size)
+        bv.define_user_data_var(address, var_type)
+        record.types.add(address)
+    return named
+
+
+def _skip_reason(outcome: DecodeOutcome, options: ApplyOptions) -> Optional[str]:
+    if not outcome.ok:
+        return "skipped: decode error"
+    if options.only_plausible and not outcome.plausible:
+        return "skipped: below threshold"
+    if options.skip_truncated and any("truncated" in warning for warning in outcome.warnings):
+        return "skipped: truncated"
+    return None
+
+
+def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = ApplyOptions()) -> ApplyResult:
+    """Annotate the successful (and, with ``only_plausible``, plausible) results in one undoable step.
+
+    The full results are always stored as the view's last results (also in
+    preview mode, which writes nothing else).
+    """
+    applied = ApplyResult()
+    if options.preview:
+        for item in results:
+            reason = _skip_reason(item.outcome, ApplyOptions(only_plausible=False))
+            applied.statuses.append(reason or "preview: nothing written")
+        _store_results(bv, results, applied.statuses)
+        return applied
+    record = load_record(bv)
+    decoded: Dict[int, Tuple[str, int]] = {}
+    reanalyze: Dict[int, Any] = {}
+    if options.tags:
+        _ensure_tag_type(bv)
+    with _transaction(bv):
+        for item in results:
+            outcome = item.outcome
+            reason = _skip_reason(outcome, options)
+            if reason is not None:
+                applied.skipped += 1
+                applied.errors += reason.endswith("error")
+                applied.below_threshold += reason.endswith("threshold")
+                applied.truncated += reason.endswith("truncated")
+                applied.statuses.append(reason)
+                continue
+            done: List[str] = []
+            try:
+                line = comment_line(outcome, options.prefix, options.comment_length)
+                if options.comment and outcome.address is not None:
+                    _merge_comment(bv.get_comment_at, bv.set_comment_at, outcome.address, line, options.prefix)
+                    record.data.add(outcome.address)
+                    applied.string_comments += 1
+                    done.append("comment")
+                if options.comment and item.call_site is not None and item.function is not None:
+                    function = item.function
+                    _merge_comment(function.get_comment_at, function.set_comment_at, item.call_site, line,
+                                   options.prefix)
+                    record.code.add((function.start, item.call_site))
+                    applied.call_comments += 1
+                    done.append("call comment")
+                if options.highlight and item.call_site is not None and item.function is not None:
+                    item.function.set_user_instr_highlight(item.call_site, HighlightStandardColor.GreenHighlightColor)
+                    record.highlights.add((item.function.start, item.call_site))
+                    applied.highlights += 1
+                    done.append("highlight")
+                if options.tags:
+                    text = escape_text(outcome.text, MAX_PREVIEW)
+                    if outcome.address is not None:
+                        bv.add_tag(outcome.address, TAG_TYPE, text, True)
+                        record.data_tags.add(outcome.address)
+                        applied.tags += 1
+                    if item.call_site is not None and item.function is not None:
+                        item.function.add_tag(TAG_TYPE, text, item.call_site)
+                        record.code_tags.add((item.function.start, item.call_site))
+                        applied.tags += 1
+                    done.append("tag")
+                patched = False
+                if options.patch:
+                    span, why = _patch(bv, item)
+                    if span is None:
+                        applied.failures.append(f"0x{outcome.address or 0:x}: not patched ({why})")
+                        done.append(f"not patched: {why}")
+                    else:
+                        patched = True
+                        applied.patched += 1
+                        applied.patched_ranges.append(span)
+                        done.append(f"patched 0x{span[0]:x}-0x{span[1]:x}")
+                if options.name_strings and _name_string(bv, item, patched, record):
+                    applied.symbols += 1
+                    done.append("named")
+                if outcome.address is not None:
+                    decoded[outcome.address] = (escape_text(outcome.text, MAX_DECODED_TEXT),
+                                                max(1, encoded_length(outcome)))
+                if item.function is not None:
+                    reanalyze[getattr(item.function, "start", id(item.function))] = item.function
+            except Exception as exc:
+                applied.failures.append(f"0x{outcome.address or 0:x}: {exc}")
+                done.append(f"failed: {exc}")
+            applied.statuses.append(", ".join(done) or "nothing to write")
+        applied.comments = applied.string_comments + applied.call_comments
+        if record.size() > MAX_RECORDED:
+            applied.failures.append(
+                f"more than {MAX_RECORDED} annotations: the record used by 'Clear decoder annotations' was not updated"
+            )
+        else:
+            try:
+                bv.store_metadata(METADATA_KEY, record.to_metadata())
+            except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+                applied.failures.append(f"could not store the annotation record: {exc}")
+        if options.inline_strings and decoded:
+            _store_decoded(bv, decoded)
+    _store_results(bv, results, applied.statuses)
+    if options.inline_strings and decoded:
+        _reanalyze(bv, reanalyze, decoded)
+    return applied
+
+
+def _reanalyze(bv: Any, functions: Dict[int, Any], decoded: Mapping[int, Any]) -> None:
+    """Re-run analysis of the functions that use decoded strings, so that decompiled code shows them."""
+    for address in list(decoded)[:MAX_REANALYZE]:
+        try:
+            for ref in bv.get_code_refs(address):
+                function = getattr(ref, "function", None)
+                if function is not None:
+                    functions.setdefault(getattr(function, "start", id(function)), function)
+        except Exception:
+            continue
+        if len(functions) >= MAX_REANALYZE:
+            break
+    for function in list(functions.values())[:MAX_REANALYZE]:
+        try:
+            function.reanalyze()
+        except Exception:
+            continue
+
+
+# ---------------------------------------------------------------------------
+# stored results, decoded strings, bindings, dialog inputs
+# ---------------------------------------------------------------------------
+
+def result_records(results: Sequence[Decoded], statuses: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """JSON-ready records of results (the fields of :data:`~.core.report.EXPORT_FIELDS`)."""
+    records = []
+    for index, item in enumerate(results):
+        outcome = item.outcome
+        output = outcome.output[:MAX_STORED_OUTPUT]
+        records.append({
+            "address": None if outcome.address is None else f"0x{outcome.address:x}",
+            "data_address": None if item.data_address is None else f"0x{item.data_address:x}",
+            "call_site": None if item.call_site is None else f"0x{item.call_site:x}",
+            "function": None if item.function is None else _name(item.function),
+            "recipe": item.recipe,
+            "score": outcome.score,
+            "plausible": outcome.plausible,
+            "encoding": outcome.encoding if outcome.ok else None,
+            "text": outcome.text[:MAX_STORED_OUTPUT] if outcome.ok else None,
+            "output_hex": output.hex(),
+            "error": outcome.error,
+            "warnings": list(outcome.warnings),
+            "status": statuses[index] if index < len(statuses) else "",
+        })
+    return records
+
+
+def _store_results(bv: Any, results: Sequence[Decoded], statuses: Sequence[str]) -> None:
+    records = result_records(results[:MAX_STORED_RESULTS], statuses)
+    try:
+        bv.store_metadata(RESULTS_KEY, {"records": records, "total": len(results)})
+    except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+        log("warn", f"could not store the results: {exc}")
+
+
+def load_results(bv: Any) -> List[Dict[str, Any]]:
+    """The records of the last decode run in ``bv`` (empty when none are stored)."""
+    stored = _query(bv, RESULTS_KEY)
+    records = stored.get("records") if isinstance(stored, dict) else None
+    if not isinstance(records, list):
+        return []
+    return [record for record in records[:MAX_STORED_RESULTS] if isinstance(record, dict)]
+
+
+_DECODED_LOCK = threading.Lock()
+_DECODED_CACHE: Dict[Any, Dict[int, Tuple[str, int]]] = {}
+
+
+def _view_key(bv: Any) -> Any:
+    file = getattr(bv, "file", None)
+    return (getattr(file, "session_id", id(bv)), getattr(bv, "view_type", ""), getattr(bv, "start", 0))
+
+
+def _parse_decoded(stored: Any) -> Dict[int, Tuple[str, int]]:
+    decoded: Dict[int, Tuple[str, int]] = {}
+    if not isinstance(stored, dict):
+        return decoded
+    for key, value in list(stored.items())[:MAX_RECORDED]:
+        try:
+            address = int(key, 16)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], int):
+            decoded[address] = (value[0][:MAX_DECODED_TEXT], max(1, value[1]))
+    return decoded
+
+
+def _store_decoded(bv: Any, entries: Mapping[int, Tuple[str, int]]) -> None:
+    current = dict(_parse_decoded(_query(bv, DECODED_KEY)))
+    current.update(entries)
+    if len(current) > MAX_RECORDED:
+        log("warn", f"more than {MAX_RECORDED} decoded strings: no more are shown in decompiled code")
+        return
+    try:
+        bv.store_metadata(DECODED_KEY, {f"{address:x}": [text, length] for address, (text, length) in current.items()})
+    except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+        log("warn", f"could not store the decoded strings: {exc}")
+        return
+    with _DECODED_LOCK:
+        _DECODED_CACHE[_view_key(bv)] = current
+
+
+def _forget_decoded(bv: Any) -> None:
+    try:
+        bv.remove_metadata(DECODED_KEY)
+    except Exception:
+        pass
+    with _DECODED_LOCK:
+        _DECODED_CACHE[_view_key(bv)] = {}
+
+
+def decoded_strings(bv: Any) -> Dict[int, Tuple[str, int]]:
+    """Address -> (escaped text, encoded length) of the strings decoded in ``bv`` (cached per view)."""
+    key = _view_key(bv)
+    with _DECODED_LOCK:
+        cached = _DECODED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    loaded = _parse_decoded(_query(bv, DECODED_KEY))
+    with _DECODED_LOCK:
+        _DECODED_CACHE.setdefault(key, loaded)
+        return _DECODED_CACHE[key]
+
+
+def decoded_string_at(bv: Any, address: int) -> Optional[Tuple[str, int]]:
+    """The decoded text and encoded length of the string at ``address``, if String Decoder decoded one there."""
+    return decoded_strings(bv).get(address)
+
+
+def _valid_binding(value: Any) -> bool:
+    return (isinstance(value, dict) and isinstance(value.get("pipeline"), list)
+            and isinstance(value.get("options"), dict))
+
+
+def load_bindings(bv: Any) -> Dict[int, Dict[str, Any]]:
+    """Decryptor start -> stored call-site decoding settings (see :func:`store_binding`)."""
+    stored = _query(bv, BINDINGS_KEY)
+    bindings: Dict[int, Dict[str, Any]] = {}
+    if not isinstance(stored, dict):
+        return bindings
+    for key, value in stored.items():
+        try:
+            start = int(key, 16)
+        except (TypeError, ValueError):
+            continue
+        if _valid_binding(value):
+            bindings[start] = value
+    return bindings
+
+
+def store_binding(bv: Any, start: int, binding: Mapping[str, Any]) -> None:
+    """Remember how the decryptor at ``start`` was decoded, for "Re-run bound decoders"."""
+    if not _valid_binding(binding):
+        raise ParseError("a binding needs a pipeline config list and an options dict")
+    bindings = {f"{key:x}": value for key, value in load_bindings(bv).items()}
+    bindings[f"{start:x}"] = dict(binding)
+    try:
+        bv.store_metadata(BINDINGS_KEY, bindings)
+    except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+        log("warn", f"could not store the decoder binding: {exc}")
+
+
+def load_inputs(bv: Any) -> Dict[str, Any]:
+    """The dialog inputs last used in ``bv`` (recipe, layout, terminator, ...)."""
+    stored = _query(bv, INPUTS_KEY)
+    return dict(stored) if isinstance(stored, dict) else {}
+
+
+def store_inputs(bv: Any, inputs: Mapping[str, Any]) -> None:
+    merged = load_inputs(bv)
+    merged.update({key: value for key, value in inputs.items() if isinstance(value, (str, int, bool))})
+    try:
+        bv.store_metadata(INPUTS_KEY, merged)
+    except Exception:  # pragma: no cover - defensive: metadata backend failure
+        pass
+
+
+# ---------------------------------------------------------------------------
+# clearing
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ClearResult:
+    """What :func:`clear_annotations_report` removed (or, for :func:`count_annotations`, would remove)."""
+
+    comments: int = 0
+    highlights: int = 0
+    tags: int = 0
+    symbols: int = 0
+    types: int = 0
+
+
+def count_annotations(bv: Any) -> ClearResult:
+    """How many annotations String Decoder recorded in ``bv``."""
+    record = load_record(bv)
+    return ClearResult(len(record.data) + len(record.code), len(record.highlights),
+                       len(record.data_tags) + len(record.code_tags), len(record.symbols), len(record.types))
+
+
+def _remove_symbol(bv: Any, address: int) -> bool:
+    symbol = bv.get_symbol_at(address)
+    if symbol is None or getattr(symbol, "auto", False) or not str(getattr(symbol, "name", "")).startswith("str_"):
+        return False
+    bv.undefine_user_symbol(symbol)
+    return True
+
+
+def clear_annotations_report(bv: Any, prefix: str = DEFAULT_PREFIX) -> ClearResult:
+    """Remove the comment lines, highlights, tags, symbols and types String Decoder recorded in ``bv``."""
+    record = load_record(bv)
+    cleared = ClearResult()
+    functions: Dict[int, Any] = {}
+
+    def attempt(what: str, address: int, action: Callable[[], Any]) -> Any:
+        try:
+            return action()
+        except Exception as exc:
+            log("warn", f"could not clear the {what} at 0x{address:x}: {exc}")
+            return False
+
+    with _transaction(bv):
+        for address in sorted(record.data):
+            cleared.comments += bool(attempt("comment", address, lambda: _strip_comment(
+                bv.get_comment_at, bv.set_comment_at, address, prefix)))
+        for start, address in sorted(record.code):
+            function = bv.get_function_at(start)
+            if function is None:
+                continue
+            functions[start] = function
+            cleared.comments += bool(attempt("comment", address, lambda: _strip_comment(
+                function.get_comment_at, function.set_comment_at, address, prefix)))
+        for start, address in sorted(record.highlights):
+            function = bv.get_function_at(start)
+            if function is None:
+                continue
+            if attempt("highlight", address, lambda: function.set_user_instr_highlight(
+                    address, HighlightStandardColor.NoHighlightColor) or True):
+                cleared.highlights += 1
+        for address in sorted(record.data_tags):
+            if attempt("tag", address, lambda: bv.remove_user_data_tags_of_type(address, TAG_TYPE) or True):
+                cleared.tags += 1
+        for start, address in sorted(record.code_tags):
+            function = bv.get_function_at(start)
+            if function is not None and attempt("tag", address, lambda: function.remove_user_address_tags_of_type(
+                    address, TAG_TYPE) or True):
+                cleared.tags += 1
+        for address in sorted(record.symbols):
+            cleared.symbols += bool(attempt("symbol", address, lambda: _remove_symbol(bv, address)))
+        for address in sorted(record.types):
+            if attempt("data variable", address, lambda: bv.undefine_user_data_var(address) or True):
+                cleared.types += 1
+        try:
+            bv.remove_metadata(METADATA_KEY)
+        except Exception:
+            pass
+    decoded = decoded_strings(bv)
+    _forget_decoded(bv)
+    if decoded:
+        _reanalyze(bv, functions, decoded)
+    return cleared
+
+
+def clear_annotations(bv: Any, prefix: str = DEFAULT_PREFIX) -> int:
+    """Remove String Decoder annotations from ``bv``; returns the number of comments changed."""
+    return clear_annotations_report(bv, prefix).comments
+
