@@ -14,6 +14,8 @@ from string_decoder.core.pipeline import TransformPipeline, make_step, step, ste
 from string_decoder.core.recipe import format_recipe, parse_recipe
 from string_decoder.core.refs import ArgRef, DataSlice, MemRef
 
+import _vectors as V
+
 
 def test_placeholders_in_steps_and_configs():
     xor = make_step("xor_single", {"key": ArgRef(2)})
@@ -109,12 +111,12 @@ def test_pipelines_concatenate():
     ("utf16_widen(big)", b"a", b"\x00a"),
     ("stride(1, 2)", b"xaxb", b"ab"),
     ("unescape(percent)", b"%41%42", b"AB"),
-    ("base58_decode", b"2NEpo7TZRRrLZSi2U", b"Hello World!"),
+    ("base58_decode", V.GENERATED["codecs"]["base58"][3]["bitcoin"].encode(),
+     bytes.fromhex(V.GENERATED["codecs"]["base58"][3]["data"])),
     ("base62_decode(inverted)", b"Z", b"\x3d"),
     ("base85_decode", C.as_bytes(__import__("base64").b85encode(b"x")), b"x"),
     ("ascii85_encode(true)", b"a", b"<~@/~>"),
-    ("z85_decode", b"HelloWorld", bytes.fromhex("864FD26FB559F75B")),
-    ("base91_decode", b"fPNKd", b"test"),
+    ("z85_decode", V.GENERATED["codecs"]["z85"][0]["text"].encode(), bytes.fromhex(V.GENERATED["codecs"]["z85"][0]["data"])),
     ("zlib_decompress", zlib.compress(b"zzz"), b"zzz"),
     ("lznt1_decompress", b"\x02\x30abc", b"abc"),
     ("add_multi(key=\"\\x01\\x02\", op=sub)", b"\x02\x03", b"\x01\x01"),

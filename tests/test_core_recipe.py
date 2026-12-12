@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import random
+from types import MappingProxyType
 
 import pytest
 
 from string_decoder.core import ciphers as C
+from string_decoder.core import derive as D
 from string_decoder.core import pipeline as P
 from string_decoder.core import recipe as R
 from string_decoder.core.errors import DSLError, ParseError
@@ -261,3 +263,55 @@ def test_fuzz_random_text_only_raises_parse_errors():
             parse_recipe(text)
         except ParseError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# key derivations are bounded before they run
+# ---------------------------------------------------------------------------
+
+def _counting_pbkdf2(monkeypatch):
+    calls = []
+
+    def fake(args):
+        calls.append(list(args))
+        return b"" * 16  # stands in for the (slow) real derivation
+
+    monkeypatch.setattr(D, "DERIVATIONS", MappingProxyType({**D.DERIVATIONS, "pbkdf2": fake}))
+    return calls
+
+
+def test_surplus_derivation_arguments_are_rejected_before_they_run(monkeypatch):
+    calls = _counting_pbkdf2(monkeypatch)
+    with pytest.raises(ParseError) as info:
+        parse_recipe('rc4(key=md5("a", pbkdf2(sha512, "", "", 1000000, 1024)))')
+    assert "md5() takes one argument" in str(info.value) and calls == []
+    with pytest.raises(ParseError) as info:
+        parse_recipe('rc4(key=cryptderivekey(sha1, "x", 16, rc4, pbkdf2(sha512, "", "", 1000000, 1024)))')
+    assert "more than 4 argument(s)" in str(info.value) and calls == []
+    assert D.MAX_ARGUMENTS == {"md5": 1, "sha1": 1, "sha256": 1, "sha384": 1, "sha512": 1, "cryptderivekey": 4,
+                               "pbkdf2": 5}
+
+
+def test_derivation_work_is_limited_per_recipe(monkeypatch):
+    calls = _counting_pbkdf2(monkeypatch)
+    one = 'pbkdf2(md5, "p", "s", 1000000, 1024)'
+    assert D.cost("pbkdf2", ["md5", "p", "s", 1000000, 1024]) == D.MAX_DERIVATION_WORK == 64_000_000
+    assert D.cost("pbkdf2", ["sha512", "p", "s", 10, 65]) == 20 and D.cost("md5", ["x"]) == 1
+    assert parse_recipe(f"rc4(key={one})").steps[0].params["key"] == b"" * 16  # alone it is accepted
+    assert len(calls) == 1
+    calls.clear()
+    with pytest.raises(ParseError) as info:
+        parse_recipe(f"rc4(key={one}) | rc4(key={one})")
+    assert "exceed the work limit" in str(info.value) and len(calls) <= 1
+    with pytest.raises(ParseError):
+        D.cost("pbkdf2", ["md5", "p", "s", 0, 16])  # validated like the derivation itself
+
+
+def test_derivations_per_recipe_are_limited():
+    sixteen = " | ".join(['xor_multi(key=md5("x"))'] * R.MAX_DERIVATIONS)
+    assert len(parse_recipe(sixteen).steps) == R.MAX_DERIVATIONS
+    with pytest.raises(ParseError) as info:
+        parse_recipe(sixteen + ' | xor_multi(key=md5("x"))')
+    assert f"at most {R.MAX_DERIVATIONS} key derivations" in str(info.value)
+    with pytest.raises(ParseError):
+        parse_recipe("rc4(key=" + "md5(" * 3 + '"x"' + ")" * 3 + ") | " + sixteen)

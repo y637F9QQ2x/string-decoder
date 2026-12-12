@@ -11,6 +11,19 @@ Everything that decodes, parses or scores is pure Python (standard library only)
 `string_decoder/core/` and has no Binary Ninja dependency. Only `bn_adapter.py` and `plugin.py`
 talk to Binary Ninja.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`, search for `String Decoder`)
+once it is listed there, or clone (or unpack) this repository into the Binary Ninja user plugin
+folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+```
+git clone https://github.com/y637F9QQ2x/string-decoder
+```
+
+It needs Binary Ninja build 10601 or later with Python 3. There are no Python dependencies outside
+the standard library.
+
 ## Quick start
 
 A typical session with a sample whose strings are decrypted by a function `decrypt_str(buf, len)`:
@@ -63,7 +76,7 @@ All commands are under **Plugins > String Decoder** and in the context menu.
 The decode dialogs offer the saved profiles and a recipe field (a chosen profile wins over the
 field; a profile's stored string settings win over the dialog's). The recipe, layout, terminator and
 call arguments you used last are remembered for each binary. Every decode dialog has an **Annotate**
-choice: *Plausible results only* (the default, from the setting `stringDecoder.onlyPlausible`),
+choice: *Plausible results only* (the default, from the setting `string_decoder.onlyPlausible`),
 *All successful results*, or *Preview only (write nothing)*. When patching is enabled you are asked
 before any byte is overwritten.
 
@@ -79,21 +92,21 @@ shown in a message box ("... failed: reason. Details are in the log."), the deta
 
 * **Comments**: `[decoded] "text"` at the string's address and, for call sites, at the call
   (`L"..."` for UTF-16LE, `Lbe"..."` for UTF-16BE, `b"..."` with `\xNN` escapes for undecodable
-  bytes), at most `stringDecoder.commentLength` characters. Existing comment lines are kept; an older
+  bytes), at most `string_decoder.commentLength` characters. Existing comment lines are kept; an older
   `[decoded]` line is replaced.
-* **Tags** of type "Decoded string" at strings and call sites (setting `stringDecoder.addTags`), so
+* **Tags** of type "Decoded string" at strings and call sites (setting `string_decoder.addTags`), so
   the Tags view lists every decoded string.
-* **Decompiled code**: with `stringDecoder.inlineStrings`, a string recognizer shows the decoded text
+* **Decompiled code**: with `string_decoder.inlineStrings`, a string recognizer shows the decoded text
   (as `decoded:"..."`) wherever HLIL uses the encoded string's address, and the affected functions are
   reanalyzed after decoding.
-* **Names** (optional, `stringDecoder.nameStrings`): a `str_<text>` symbol and a sized data variable
+* **Names** (optional, `string_decoder.nameStrings`): a `str_<text>` symbol and a sized data variable
   (`char[n]`/`wchar16[n]` after patching, otherwise `uint8_t[n]`); user-defined names and types are
   never replaced. The size is that of the encoded string itself - for byte-wise, stream and block
   ciphers the decoded string and its terminator (whole blocks), the same bytes a patch writes - not
   the bytes read after it, so the type and the inline string never cover the encrypted strings that
   follow.
 * **Highlights** of decoded call sites (optional).
-* **Patches** (optional, `stringDecoder.patchBytes`): the encoded bytes are overwritten with the
+* **Patches** (optional, `string_decoder.patchBytes`): the encoded bytes are overwritten with the
   decoded bytes. For byte-wise and stream ciphers only the decoded string and its terminator are
   written (whole blocks for block ciphers), so encrypted strings that follow stay intact. For recipes
   that change the length (encodings, slices, decompression) the whole encoded string is replaced
@@ -104,7 +117,8 @@ All writes of one command happen in a single undoable transaction. What was writ
 the database (metadata `string_decoder.annotations`), which is what **Clear decoder annotations...**
 uses. The last results (with the full text) are stored too (`string_decoder.results`), as are the
 decoded strings shown in decompiled code (`string_decoder.decoded`) and the decryptors decoded at
-call sites (`string_decoder.bindings`).
+call sites (`string_decoder.bindings`). Each is stored as versioned JSON text; damaged or unknown
+data is ignored, and the unversioned records of earlier releases are still read.
 
 Decoded strings come from untrusted binaries, so comments, tags, reports and inline strings escape
 control and format characters (including bidirectional overrides), reports escape Markdown and HTML
@@ -114,26 +128,30 @@ characters, and CSV exports defuse cells that a spreadsheet would run as a formu
 
 | Key | Default | Meaning |
 |---|---|---|
-| `stringDecoder.defaultRecipe` | empty | Recipe pre-filled when the binary has no last-used recipe. |
-| `stringDecoder.scoreThreshold` | 0.5 | Results scoring above this (0 to 1) are plausible. Profiles carry their own threshold. |
-| `stringDecoder.stringLayout` | `cstring` | Default layout for strings located by address. |
-| `stringDecoder.terminator` | `auto` | Default cut of the decoded output: `auto`, `none`, `nul` or `wnul`. |
-| `stringDecoder.maxLength` | 4096 | Most bytes read for one string (1 to 1048576); also caps length arguments. |
-| `stringDecoder.addComments` | true | Write comments. |
-| `stringDecoder.commentLength` | 200 | Longest decoded text in a comment (16 to 4096). |
-| `stringDecoder.onlyPlausible` | true | Default of the Annotate choice: plausible results only. |
-| `stringDecoder.skipTruncated` | false | Do not annotate strings that had no terminator within the maximum length. |
-| `stringDecoder.highlightCallSites` | false | Highlight decoded call sites in green. |
-| `stringDecoder.addTags` | true | Tag decoded strings and call sites. |
-| `stringDecoder.nameStrings` | false | Define `str_<text>` symbols and sized data variables. |
-| `stringDecoder.inlineStrings` | true | Show decoded text in decompiled code (when turned off, the string recognizer is not registered at the next start). |
-| `stringDecoder.patchBytes` | false | Overwrite encoded bytes with decoded bytes (asks first). |
-| `stringDecoder.followWrappers` | true | Decode the calls of wrapper functions that pass their parameter on to the decryptor. |
-| `stringDecoder.bruteForceFamilies` | `xor_single`, `add_sub`, `rol_byte`, `not`, `xor_index`, `xor_chain`, `xor_multi`, `xor_rol`, `rol_xor` | Families pre-filled in the brute-force dialogs. |
-| `stringDecoder.bruteForceTop` | 10 | Number of brute-force candidates (1 to 100). |
-| `stringDecoder.bruteForceMaxKeyLength` | 16 | Longest repeating key `xor_multi` tries (2 to 64). |
+| `string_decoder.defaultRecipe` | empty | Recipe pre-filled when the binary has no last-used recipe. |
+| `string_decoder.scoreThreshold` | 0.5 | Results scoring above this (0 to 1) are plausible. Profiles carry their own threshold. |
+| `string_decoder.stringLayout` | `cstring` | Default layout for strings located by address. |
+| `string_decoder.terminator` | `auto` | Default cut of the decoded output: `auto`, `none`, `nul` or `wnul`. |
+| `string_decoder.maxLength` | 4096 | Most bytes read for one string (1 to 1048576); also caps length arguments. |
+| `string_decoder.addComments` | true | Write comments. |
+| `string_decoder.commentLength` | 200 | Longest decoded text in a comment (16 to 4096). |
+| `string_decoder.onlyPlausible` | true | Default of the Annotate choice: plausible results only. |
+| `string_decoder.skipTruncated` | false | Do not annotate strings that had no terminator within the maximum length. |
+| `string_decoder.highlightCallSites` | false | Highlight decoded call sites in green. |
+| `string_decoder.addTags` | true | Tag decoded strings and call sites. |
+| `string_decoder.nameStrings` | false | Define `str_<text>` symbols and sized data variables. |
+| `string_decoder.inlineStrings` | true | Show decoded text in decompiled code (when turned off, the string recognizer is not registered at the next start). |
+| `string_decoder.patchBytes` | false | Overwrite encoded bytes with decoded bytes (asks first). |
+| `string_decoder.followWrappers` | true | Decode the calls of wrapper functions that pass their parameter on to the decryptor. |
+| `string_decoder.bruteForceFamilies` | `xor_single`, `add_sub`, `rol_byte`, `not`, `xor_index`, `xor_chain`, `xor_multi`, `xor_rol`, `rol_xor` | Families pre-filled in the brute-force dialogs. |
+| `string_decoder.bruteForceTop` | 10 | Number of brute-force candidates (1 to 100). |
+| `string_decoder.bruteForceMaxKeyLength` | 16 | Longest repeating key `xor_multi` tries (2 to 64). |
 
 Invalid setting values are ignored with a warning in the log.
+
+Earlier releases named these settings `stringDecoder.<name>`. Every setting lists its old key under
+`aliases`, Binary Ninja's settings property for renamed keys, so values saved under the old names
+are read as the new ones after an upgrade and nothing has to be set again.
 
 ## Recipes
 
@@ -156,7 +174,9 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
   `cryptderivekey(hash, secret, length[, rc4|aes|3des])` (Windows `CryptDeriveKey`, including the
   0x36/0x5C expansion used for AES and 3DES with MD5/SHA-1) and
   `pbkdf2(hash, password, salt, iterations, length)`. Example:
-  `rc4(key=cryptderivekey(sha1, "secret", 16))`.
+  `rc4(key=cryptderivekey(sha1, "secret", 16))`. A recipe may hold at most 16 derivations, and
+  together they may not need more work than one `pbkdf2` with 1,000,000 iterations and 1,024
+  bytes of MD5 output.
 * **References**:
   * `@0x401000:16` - 16 bytes read from the binary at that address (for keys and IVs stored in the
     sample);
@@ -203,7 +223,6 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
 | `base85_decode` / `base85_encode` | - | Base85 (RFC 1924 alphabet, as git and Python's `b85`) |
 | `ascii85_decode` / `ascii85_encode` | `adobe=false` (encode) | Ascii85, with or without `<~ ~>` |
 | `z85_decode` / `z85_encode` | - | Z85 (ZeroMQ) |
-| `base91_decode` / `base91_encode` | - | basE91 |
 | `hex_decode` / `hex_encode` | `lenient=false` (decode) | hexadecimal text; `lenient` ignores `0x`/`\x` prefixes and `, : ; - . | _` separators |
 | `utf16_narrow` / `utf16_widen` | `endian=little`, `strict=true` | UTF-16 code units to bytes and back (Base64 or hex stored as `wchar_t`) |
 | `unescape` | `style=auto` (`percent`, `c`, `js`) | resolve `%XX`, `\n \xHH \ooo` and `\uXXXX \u{...}` escapes |
@@ -228,7 +247,8 @@ Details:
 * **Base64/Base32 decoding** ignores ASCII whitespace and trailing NUL bytes; padding is optional,
   but if present it must be complete. Alphabets must be distinct printable ASCII characters and
   the padding character (or none, `pad=""`) must not be in the alphabet.
-* **Decompression** stops at 16 MiB of output (no decompression bombs).
+* **Decompression** stops at 16 MiB of output, and LZMA decoders may use at most 256 MiB of memory
+  (no decompression bombs).
 * Block modes do not pad or unpad by themselves; add `pkcs7_unpad` after a decryption that needs it.
 
 Most steps have an inverse (for example `aes_cbc_decrypt` and `aes_cbc_encrypt`), which the tests
@@ -290,10 +310,12 @@ or Korean Hangul) and UTF-8 text are decoded first. The score is the cube of the
 characters, times a mix of the share of letters and digits and a language credit: mostly how typical
 the character transitions are under a character bigram model trained on a built-in corpus of the
 strings programs hide (English messages, API, DLL, path, registry, URL, HTTP and command-line
-strings), plus English letter-frequency fit (Lewand's table) and the share of the 50 most common
-English bigrams (Norvig's counts). Chinese, Japanese and Korean text is rated by its share of common
-characters (the first-level Hanzi of GB 2312, the first-level Kanji of JIS X 0208, the frequent
-characters of Big5, the Hangul syllables of KS X 1001 and all Kana) and gains confidence with every
+strings), plus how well the letter frequencies and the share of the 50 most common letter pairs
+match those of the corpus's English sentences (computed from them when the plugin loads; no
+external word list or frequency table is used). Chinese, Japanese and Korean text is rated by its
+share of common characters (the first-level Hanzi of GB 2312, the first-level Kanji of JIS X 0208,
+the frequent characters of Big5, the Hangul syllables of KS X 1001 and all Kana, enumerated with
+Python's own codecs) and gains confidence with every
 character (two common characters score about 0.59, five or more about 0.9); letters of another
 non-Latin script get a fixed share of the credit. The score is reduced for transitions that read
 worse than typical strings, unknown words, characters repeating at a fixed distance (the trace of a
@@ -334,7 +356,7 @@ them printable, so the brute-force report lists several candidates.
 | `not` | 1 |
 | `xor_index` | offsets 0..255 |
 | `xor_chain` | `xor_chain_decrypt` with init 0..255 |
-| `xor_multi` | repeating XOR keys of 2 to `stringDecoder.bruteForceMaxKeyLength` bytes, solved (see below) |
+| `xor_multi` | repeating XOR keys of 2 to `string_decoder.bruteForceMaxKeyLength` bytes, solved (see below) |
 | `xor_rol` / `rol_xor` | XOR 1..255 combined with rotate 1..7 (1,785 keys each) |
 | `xor_add` / `add_xor` | XOR 1..255 combined with subtract 1..255 (65,025 keys each; slow) |
 | `xor_rolling` | init 0..255 x step 2..255 (65,024 keys; slow) |
@@ -381,7 +403,7 @@ save it as a profile (together with the string settings of the run). A candidate
 string is annotated even when it scores at or below the threshold, since it was chosen explicitly; a
 key picked for all calls of a decryptor asks first which results to annotate (plausible only, all,
 or preview). The search can be cancelled from the task bar; the report then shows the best
-candidates found so far.
+candidate found so far and any others already decoded in full.
 
 ## String layouts and terminators
 
@@ -397,7 +419,7 @@ candidates found so far.
 Length prefixes and length arguments are multiplied by the **length unit** (2 for `wchar_t` counts,
 4 for 32-bit units) and the **length adjustment** is added (for counts that include or exclude the
 terminator). A `cstring` or `wstring` that has no terminator within the maximum length is decoded
-with a "may be truncated" warning (and skipped with `stringDecoder.skipTruncated`).
+with a "may be truncated" warning (and skipped with `string_decoder.skipTruncated`).
 
 The terminator cuts the *decoded* output, which handles strings whose terminator is encrypted with
 the text: `nul` at the first NUL byte, `wnul` at the first aligned NUL unit, `none` keeps
@@ -411,7 +433,7 @@ with Binary Ninja's `Function.get_parameter_at` and, when that has no answer, th
 values and pointers, constant data, imported addresses, a single possible value, stack addresses
 and parameters of the caller. Calls through **thunks** (functions that only jump to the decryptor)
 count as calls of the decryptor. When a call inside a **wrapper** function passes the wrapper's own
-parameter, the calls of the wrapper are decoded instead (setting `stringDecoder.followWrappers`, two
+parameter, the calls of the wrapper are decoded instead (setting `string_decoder.followWrappers`, two
 levels deep). When the argument points to a **stack buffer** filled by constant stores before the
 call (stack strings), the bytes are rebuilt from those MLIL stores (only a call-site comment is
 written, as the string has no address). The **pointer argument** choice also handles an argument
@@ -460,12 +482,24 @@ duplicate keys, unknown keys, `NaN`/`Infinity`, duplicate names and invalid step
 damaged profiles file is never overwritten; the profile commands report the error and the decode
 dialogs say that the saved profiles could not be read and continue with the recipe field.
 
-## Limits and performance
+## Limitations
 
+* String Decoder does not emulate a program's own decryption routine: it applies a recipe you give,
+  or a key the brute force finds for the simple cipher families listed above. Strings decoded by
+  routines that do not fit a recipe need another approach (see Prior art).
+* basE91 is not supported. Earlier releases had `base91_decode` and `base91_encode` steps; basE91 is
+  defined only by its reference implementation, not by a separate specification, so String Decoder
+  no longer includes an implementation of it. A recipe that names one of these steps is rejected with
+  a message saying so; a profiles file that still holds such a profile is reported as unreadable with
+  the same message (and never overwritten) until that profile is removed from the file.
+* The plausibility score is a heuristic (see Plausibility score): short strings can be rated wrongly,
+  so reports always show the score and the brute force lists several candidates.
 * Pipeline data is limited to 16 MiB, recipes to 32 steps and 65536 characters, a selection read
-  to 16 MiB and one string to 1 MiB; call-site decoding handles at most 100,000 call sites, string
-  tables at most 100,000 entries (blobs of 1 MiB), Base58/Base62 64 KiB, and brute force 1 MiB of
-  input.
+  to 16 MiB and one string to 1 MiB; call-site decoding handles at most 100,000 call sites (also
+  through wrappers), string tables at most 100,000 entries (blobs of 1 MiB; a larger table selection
+  is decoded up to its first 1 MiB, and the report says so), Base58/Base62 64 KiB, and brute force
+  1 MiB of input and 16 MiB of output of the recipe before the searched step. The stored last
+  results keep the full text and bytes of the first 64 MiB of results; later ones keep a preview.
 * The ciphers are pure Python. Measured with CPython 3.14 on the development machine, AES,
   ChaCha20 and TEA/XTEA run at roughly 0.5 to 1 MiB/s, RC4 at about 11 MiB/s and the example DSL
   program at about 2.5 MiB/s; XOR and Base64 are much faster. A brute force of the default families
@@ -476,39 +510,99 @@ dialogs say that the saved profiles could not be read and continue with the reci
   plugin's own `ParseError`/`CipherError`, never `IndexError`, `struct.error`, `RecursionError` or
   `MemoryError`; every parser is fuzzed with 2,000 or more seeded inputs in the tests.
 
-## Verification
+## Development
 
-`python -m pytest` runs the test suite against a stand-in `binaryninja` package in
-`tests/fake_binaryninja`, so no Binary Ninja installation or licence is needed. It includes:
+The decoding, parsing and scoring code lives in `string_decoder/core` (standard library only). The
+Binary Ninja side (`bn_adapter.py`, `plugin.py`) is tested against an offline stand-in of the Binary
+Ninja API in `tests/fake_binaryninja`, so no Binary Ninja installation or licence is needed. Run the
+tests the way CI does (CPython 3.10 to 3.13 on Linux, Windows and macOS); the last command fails when
+the line and branch coverage of `string_decoder/core` drops below 90%:
 
-* known-answer tests: RC4 (RFC 6229), AES S-box, key expansion and ciphers (FIPS-197 Appendices
-  A to C), AES-CBC, CFB8, CFB128, OFB and CTR (NIST SP 800-38A), ChaCha20 (RFC 8439), ChaCha8/12
-  (draft-strombergson-chacha-test-vectors), HChaCha20 (draft-irtf-cfrg-xchacha), XChaCha20, Salsa20
-  and XSalsa20 (cross-checked with PyCryptodome and libsodium), TEA and XTEA (Bouncy Castle and Linux
-  `testmgr.h`), XXTEA (published vectors), Base64/Base32/Base16 (RFC 4648), Base58, Z85 and basE91
-  reference examples, `CryptDeriveKey` and LZNT1 vectors produced by Windows itself, PBKDF2
-  (RFC 6070);
+```
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
+```
+
+The tests include:
+
+* known answers from two kinds of source only: the AES examples of NIST FIPS-197 (Appendices A to C)
+  and SP 800-38A (CBC, CFB8, CFB128, OFB and CTR), works of the U.S. Government in the public domain;
+  and `tests/data/vectors.json`, generated by `tools/make_test_vectors.py` from inputs chosen for this
+  repository with independent implementations - PyCryptodome (RC4, AES-CTR/CFB/OFB, ChaCha20,
+  XChaCha20, HChaCha20, Salsa20), PyNaCl/libsodium (XSalsa20), the `xtea` and `xxtea` packages,
+  pyzmq (Z85), the `base58` package, and Windows itself (`CryptDeriveKey`, and LZNT1 through
+  `RtlCompressBuffer`). Those packages are needed only to regenerate the file; the script says how;
+* comparisons with independent code: Base64, Base32, Base16, Base85, Ascii85 and PBKDF2 against
+  Python's `base64` and `hashlib` modules; reduced-round ChaCha and Salsa20, ChaCha with a 16-byte
+  key and TEA against the deliberately plain implementations in `tests/_reference.py` (which are first
+  checked against the generated answers where a package covers the primitive); an RC4 written in the
+  DSL against `rc4`; compiled DSL programs against an independent reference evaluator;
 * round trips: encrypt-then-decrypt for random pipelines, recipe format/parse, DSL source
   unparse/parse, profiles save/load, string layouts write/read, encodings;
-* differential tests: Base64/Base32/Base85 against Python's `base64` module, an RC4 written in the
-  DSL against `rc4`, and compiled DSL programs against an independent reference evaluator;
 * regression tests from the audit: brute force of an XOR-encrypted UTF-16 string, multi-byte XOR
   recovery on 8-bit and UTF-16 strings (alone and jointly), the true plaintext outscoring every
   output the solver chose, Chinese, Japanese and Korean scoring, patching and data types that keep
   the next encrypted string intact, near-miss outputs of wrong keys;
 * seeded fuzzing (2,000 or more inputs each) of every parser;
-* tests of the adapter and of every command against the fake API;
+* tests of the adapter and of every command against the fake API, including the settings renamed
+  from earlier releases;
 * checks of the manifest, of the entry point loaded under a random package name, and static
-  checks of the engineering rules (standard-library-only core, relative imports, no
-  `eval`/`exec`, no network or subprocess modules, Python 3.10 syntax).
+  checks of the engineering rules (standard-library-only core without file access, relative
+  imports, no `eval`/`exec`, no network or subprocess modules, Python 3.10 syntax).
 
-When a local Binary Ninja installation is found, `tests/test_api_conformance.py` also checks the
-API members the plugin uses, and the stand-in's signatures and enum values, against its Python
-sources (set `BN_INSTALL_DIR` to point at one; otherwise the module is skipped).
+All test data is either public domain (the NIST examples) or synthetic and machine-generated as
+described above; `tests/data/PROVENANCE.md` records where each part comes from.
 
-Requires Binary Ninja build 10601 or newer. Python 3.10, 3.11, 3.12 and 3.13 are supported (the
-tests also pass on 3.14).
+| Environment variable | Effect |
+|---|---|
+| `BN_INSTALL_DIR` | Binary Ninja installation whose Python API sources `tests/test_api_conformance.py` compares the stand-in with (API members the plugin uses, signatures, enum values). Without it the usual installation folders are tried; the module is skipped when none is found, as on CI. |
+
+Requires Binary Ninja build 10601 or newer. Python 3.10, 3.11, 3.12 and 3.13 are supported.
+
+## Prior art
+
+Recovering the strings that programs hide is well-trodden ground, and the tools below have served
+analysts for far longer and in far more situations than this plugin. String Decoder is a small,
+independent helper that covers a part of that ground inside Binary Ninja, and its approach owes
+much to what these projects showed. Many thanks to their authors for building and sharing them:
+
+- [CyberChef](https://github.com/gchq/CyberChef) by GCHQ (Apache-2.0) lets analysts chain data
+  operations one after another into a "recipe". String Decoder's recipes follow that idea with a much
+  smaller set of steps; for general data transformation, CyberChef is the tool to use.
+- [FLARE FLOSS](https://github.com/mandiant/flare-floss) (FLARE Obfuscated String Solver) by
+  Mandiant (Apache-2.0) recovers stack strings, tight strings and strings that a program decodes at
+  run time, by finding its decoding routines and emulating them. String Decoder emulates nothing: it
+  applies a recipe you give, or a key found by brute force, to the strings passed to a decryptor you
+  choose. For strings decoded by routines you have not identified, FLOSS is the tool to use.
+- [xortool](https://github.com/hellman/xortool) by hellman (MIT) estimates the length of a repeating
+  XOR key and then the key itself from character frequencies. The `xor_multi` search builds on the
+  same classical ideas, among them William F. Friedman's index of coincidence.
+
+The display of decoded text in decompiled code relies on Binary Ninja's own `StringRecognizer` API
+by Vector 35.
+
+The ciphers, encodings and formats follow their public specifications and documentation: AES (NIST
+FIPS-197 and SP 800-38A); ChaCha20 (RFC 8439, by Y. Nir and A. Langley) and XChaCha20
+(draft-irtf-cfrg-xchacha, by S. Arciszewski); Salsa20, XSalsa20 and the original ChaCha
+(D. J. Bernstein); TEA, XTEA and XXTEA (D. Wheeler and R. Needham); RC4 (the published ARCFOUR
+algorithm); Base64 and Base32 (RFC 4648); Base85 (RFC 1924) and Ascii85 through Python's own
+`base64` module; Z85 (ZeroMQ RFC 32); the Base58 alphabets of Bitcoin, Flickr and Ripple; PBKDF2
+(RFC 8018) through Python's `hashlib`; and Microsoft's documentation of `CryptDeriveKey` and of LZNT1
+([MS-XCA]).
+
+No code from these projects is used; this implementation follows the public specifications and
+documentation listed above. String Decoder is not affiliated with or endorsed by GCHQ, Mandiant,
+hellman, Vector 35, NIST, the IETF, the ZeroMQ project, Microsoft or any of the authors named above.
+If a credit here is wrong or missing, please open an issue so that it can be corrected.
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+`.github/workflows/release.yml` is the release workflow of Vector 35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License), kept unmodified as that file
+invites plugin repositories to do; its license notice is reproduced in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The test data is public domain (the NIST AES
+examples) or generated for this repository (see `tests/data/PROVENANCE.md`); the repository contains
+no other third-party files.
+
+MIT, see [LICENSE](LICENSE).

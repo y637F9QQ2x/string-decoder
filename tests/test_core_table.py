@@ -69,6 +69,32 @@ def test_entry_limit(monkeypatch):
         T.parse_pairs(bytes(24), 4, 4)
 
 
+def test_entry_limit_is_checked_before_any_entry_is_read(monkeypatch):
+    monkeypatch.setattr(T, "MAX_ENTRIES", 2)
+    reads = []
+
+    class CountingReader(T.ByteReader):
+        def uint(self, *args, **kwargs):
+            reads.append(1)
+            return super().uint(*args, **kwargs)
+
+    class CountingBytes(bytes):
+        def __getitem__(self, item):
+            reads.append(1)
+            return bytes.__getitem__(self, item)
+
+    monkeypatch.setattr(T, "ByteReader", CountingReader)
+    monkeypatch.setattr(T, "as_bytes", lambda value, name="data": value)
+    for call in (lambda: T.parse_pointers(CountingBytes(12), 4), lambda: T.parse_pairs(CountingBytes(24), 4, 4),
+                 lambda: T.split_stride(CountingBytes(b"abc"), 1)):
+        with pytest.raises(ParseError) as info:
+            call()
+        assert "at most 2 entries, got 3" in str(info.value)
+    assert reads == []
+    assert T.parse_pointers(CountingBytes(8), 4) == [0, 0] and len(reads) == 2  # within the limit: read as before
+    assert T.split_stride(CountingBytes(b"abcd"), 2) == [(0, b"ab"), (2, b"cd")]
+
+
 def test_fuzz_only_raises_parse_errors():
     rng = random.Random(42)
     for _ in range(2000):

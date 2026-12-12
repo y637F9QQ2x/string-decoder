@@ -50,6 +50,7 @@ the minimum of their scores, which is far more reliable than one string.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import Counter
 from dataclasses import dataclass, field
@@ -73,6 +74,7 @@ __all__ = (
     "MAX_KEY_LENGTH",
     "MAX_TOP",
     "MAX_INPUT_BYTES",
+    "MAX_PRE_OUTPUT_BYTES",
     "MAX_SAMPLES",
     "AGGREGATES",
     "KEY_LENGTH_PENALTY",
@@ -95,6 +97,8 @@ DEFAULT_MAX_KEY_LENGTH = 16
 MAX_KEY_LENGTH = 64
 MAX_TOP = 1000
 MAX_INPUT_BYTES = 1 << 20
+#: Total output of the ``pre`` recipe (a decompressing recipe can expand the 1 MiB of input a thousandfold).
+MAX_PRE_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_SAMPLES = 10_000
 MAX_CRIB_POSITIONS = 4096
 AGGREGATES = ("mean", "min")
@@ -623,6 +627,8 @@ def _xor_multi_keys(heads: Sequence[bytes], samples: Sequence[bytes], max_length
                 else:
                     variants.append(fixed)
         for fixed in variants:
+            if should_cancel is not None and should_cancel():
+                return
             if len(fixed) == length:
                 solutions = [(bytes(fixed[column] for column in range(length)),
                               {column: [value] for column, value in fixed.items()})]
@@ -819,11 +825,17 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
     if pre is not None:
         processed = []
         problems = []
+        total = 0
         for item in items:
             try:
-                processed.append(pre.apply(item))
+                output = pre.apply(item)
             except DecoderError as exc:
                 problems.append(str(exc))
+                continue
+            total += len(output)
+            if total > MAX_PRE_OUTPUT_BYTES:  # checked as it grows: a decompressing recipe can expand the input
+                raise ParseError(f"the pre-recipe output is limited to {MAX_PRE_OUTPUT_BYTES} bytes in total")
+            processed.append(output)
         if problems and not processed:
             raise ParseError(f"the pre-recipe failed: {problems[0]}")
         items = processed
@@ -834,13 +846,15 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
     scorer = _Scorer(terminator, post, aggregate)
     penalty = _KeyPenalty(items, crib, terminated, post is None)
     ranked: List[_Ranked] = []
-    seen: Set[Tuple[bytes, ...]] = set()
+    # a fixed-size digest per candidate's outputs, not the outputs themselves (candidates x sampled bytes)
+    seen: Set[bytes] = set()
     order = 0
 
     def offer(steps: Steps, outputs: Tuple[bytes, ...], family: str, prefilter: bool = True) -> None:
-        if outputs in seen:
+        digest = _outputs_digest(outputs)
+        if digest in seen:
             return
-        seen.add(outputs)
+        seen.add(digest)
         result = scorer(outputs, prefilter)
         if result is not None:
             ranked.append((result[0], penalty(steps, outputs, result[1]), order, steps, family))
@@ -856,9 +870,23 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
         for steps, outputs in _enumerate(family, heads):
             order += 1
             if should_cancel is not None and order % _CANCEL_EVERY == 0 and should_cancel():
-                return _finish(items, ranked, top, scorer, penalty)
+                # already cancelled: only the best candidate is decoded in full
+                return _finish(items, ranked, top, scorer, penalty, _cancelled)
             offer(steps, outputs, family)
-    return _finish(items, ranked, top, scorer, penalty)
+    return _finish(items, ranked, top, scorer, penalty, should_cancel)
+
+
+def _cancelled() -> bool:
+    return True
+
+
+def _outputs_digest(outputs: Sequence[bytes]) -> bytes:
+    """A 128-bit digest of a candidate's outputs (length-prefixed, so different splits never collide)."""
+    digest = hashlib.blake2b(digest_size=16, usedforsecurity=False)
+    for item in outputs:
+        digest.update(len(item).to_bytes(8, "little"))
+        digest.update(item)
+    return digest.digest()
 
 
 # (score, penalty, order, steps, family) of a candidate scored on the sample prefixes
@@ -961,11 +989,17 @@ def _search_xor_multi(heads: Sequence[bytes], items: Sequence[bytes], max_length
 
 
 def _finish(items: Sequence[bytes], ranked: List[_Ranked], top: int, scorer: _Scorer,
-            penalty: _KeyPenalty) -> List[Candidate]:
-    """Decode the best ``top`` candidates in full, score them again and rank them by score minus penalty."""
+            penalty: _KeyPenalty, should_cancel: Optional[Callable[[], bool]] = None) -> List[Candidate]:
+    """Decode the best ``top`` candidates in full, score them again and rank them by score minus penalty.
+
+    Once one candidate is decoded, ``should_cancel`` is polled before each
+    further one; when it returns True the candidates decoded so far are kept.
+    """
     ranked.sort(key=lambda item: (-(item[0] - item[1]), item[2]))
     results: List[Tuple[float, int, Candidate]] = []
     for _, _, order, steps, family in ranked[:top]:
+        if results and should_cancel is not None and should_cancel():
+            break
         raws = [_apply_steps(item, steps) for item in items]
         rescored = scorer(raws, False)
         if rescored is None:

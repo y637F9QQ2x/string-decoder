@@ -8,6 +8,7 @@ import pytest
 from string_decoder.core import ciphers as C
 from string_decoder.core.errors import CipherError, DecoderError, ParseError
 
+import _reference as R
 import _vectors as V
 
 FUZZ = 2000
@@ -18,18 +19,19 @@ def _rand(rng: random.Random, low: int, high: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# RC4 (RFC 6229)
+# RC4 (known answers generated with PyCryptodome's ARC4, see tests/data/PROVENANCE.md)
 # ---------------------------------------------------------------------------
 
-def test_rc4_rfc6229_40bit_key_all_offsets():
-    stream = C.rc4(bytes(4112), V.RC4_40BIT_KEY)
-    for offset, expected in V.RC4_40BIT_STREAM.items():
+RC4 = V.GENERATED["rc4"]
+
+
+@pytest.mark.parametrize("vector", RC4, ids=lambda vector: f"{len(vector['key']) // 2}-byte key")
+def test_rc4_keystream_matches_an_independent_implementation(vector):
+    key = bytes.fromhex(vector["key"])
+    offsets = {int(offset): bytes.fromhex(block) for offset, block in vector["stream"].items()}
+    stream = C.rc4(bytes(max(offsets) + 16), key)
+    for offset, expected in offsets.items():
         assert stream[offset:offset + 16] == expected, offset
-
-
-@pytest.mark.parametrize("key,expected", V.RC4_FIRST_BLOCK, ids=lambda value: value.hex()[:12])
-def test_rc4_rfc6229_other_key_lengths(key, expected):
-    assert C.rc4(bytes(16), key) == expected
 
 
 def test_rc4_is_symmetric_and_drop_skips_keystream():
@@ -37,10 +39,10 @@ def test_rc4_is_symmetric_and_drop_skips_keystream():
     secret = C.rc4(plain, b"Key")
     assert secret != plain
     assert C.rc4(secret, b"Key") == plain
-    full = C.rc4(bytes(64), V.RC4_40BIT_KEY)
-    assert C.rc4(bytes(48), V.RC4_40BIT_KEY, drop=16) == full[16:]
-    # the classic "Key"/"Plaintext" example
-    assert C.rc4(b"Plaintext", b"Key").hex() == "bbf316e8d940af0ad3"
+    key = bytes.fromhex(RC4[0]["key"])
+    full = C.rc4(bytes(1040), key)
+    assert C.rc4(bytes(48), key, drop=16) == full[16:64]
+    assert C.rc4(bytes(16), key, drop=1024) == bytes.fromhex(RC4[0]["stream"]["1024"])
 
 
 def test_rc4_parameter_validation():
@@ -159,40 +161,33 @@ def test_aes_modes_round_trip_random():
 
 
 # ---------------------------------------------------------------------------
-# ChaCha20 (RFC 8439)
+# ChaCha20 (known answers generated with PyCryptodome, see tests/data/PROVENANCE.md)
 # ---------------------------------------------------------------------------
 
-def test_chacha20_block_function_section_2_3_2():
-    key, nonce, counter, block = V.CHACHA_BLOCK_2_3_2
-    assert C.chacha20_block(key, counter, nonce) == block
+CHACHA = V.GENERATED["chacha"]["stream"]
 
 
-def test_chacha20_encryption_section_2_4_2():
-    key, nonce, counter, plain, cipher = V.CHACHA_2_4_2
-    assert len(plain) == 114
-    assert C.chacha20(plain, key, nonce, counter) == cipher
-    assert C.chacha20(cipher, key, nonce, counter) == plain
-
-
-@pytest.mark.parametrize("counter,block", V.CHACHA_A1, ids=["A.1#1", "A.1#2"])
-def test_chacha20_appendix_a1_keystream(counter, block):
-    assert C.chacha20_block(bytes(32), counter, bytes(12)) == block
-    assert C.chacha20(bytes(64), bytes(32), bytes(12), counter) == block
-
-
-def test_chacha20_appendix_a2_vector_2():
-    key, nonce, counter, plain, cipher = V.CHACHA_A2
-    assert len(plain) == 375
-    assert C.chacha20(plain, key, nonce, counter) == cipher
+@pytest.mark.parametrize("vector", CHACHA, ids=lambda vector: f"nonce{len(vector['nonce']) // 2}-ctr{vector['counter']}")
+def test_chacha20_matches_an_independent_implementation(vector):
+    key, nonce = bytes.fromhex(vector["key"]), bytes.fromhex(vector["nonce"])
+    plain, cipher = bytes.fromhex(vector["plain"]), bytes.fromhex(vector["cipher"])
+    assert C.chacha20(plain, key, nonce, vector["counter"]) == cipher
+    assert C.chacha20(cipher, key, nonce, vector["counter"]) == plain
+    if len(nonce) != 24:  # the block function gives the keystream of one block
+        stream = bytes(a ^ b for a, b in zip(plain, cipher))
+        assert C.chacha20_block(key, vector["counter"], nonce) == stream[:64]
 
 
 def test_chacha20_original_64bit_nonce_layout():
     # with a zero nonce and counter both layouts produce the same first block
-    assert C.chacha20(bytes(64), bytes(32), bytes(8)) == V.CHACHA_A1[0][1]
+    zero_12 = next(v for v in CHACHA if v["nonce"] == "00" * 12 and v["counter"] == 0 and v["key"] == "00" * 32)
+    first_block = bytes(a ^ b for a, b in zip(bytes.fromhex(zero_12["plain"]), bytes.fromhex(zero_12["cipher"])))[:64]
+    assert C.chacha20(bytes(64), bytes(32), bytes(8)) == first_block == C.chacha20(bytes(64), bytes(32), bytes(12))
     # the 64-bit counter carries into the high word
     low = C.chacha20_block(bytes(32), 0xFFFFFFFF, bytes(8))
     high = C.chacha20_block(bytes(32), 0x100000000, bytes(8))
     assert C.chacha20(bytes(128), bytes(32), bytes(8), 0xFFFFFFFF) == low + high
+    assert high == R.chacha_block(bytes(32), bytes(8), 0x100000000)
 
 
 def test_chacha20_validation_and_counter_overflow():
@@ -215,28 +210,36 @@ def test_chacha20_validation_and_counter_overflow():
 # TEA / XTEA
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("key,plain,cipher", V.TEA_BE)
-def test_tea_published_vectors_big_endian(key, plain, cipher):
-    assert C.tea_encrypt(plain, key) == cipher
-    assert C.tea_decrypt(cipher, key) == plain
+XTEA = V.GENERATED["xtea"]
 
 
-@pytest.mark.parametrize("key,plain,cipher", V.TEA_LE)
-def test_tea_published_vectors_little_endian(key, plain, cipher):
-    assert C.tea_encrypt(plain, key, endian="little") == cipher
-    assert C.tea_decrypt(cipher, key, endian="little") == plain
+@pytest.mark.parametrize("vector", XTEA, ids=lambda vector: f"{vector['mode']}-{vector['endian']}")
+def test_xtea_matches_an_independent_implementation(vector):
+    """Known answers of the public-domain ``xtea`` package (ECB and CBC, both word orders)."""
+    key, iv = bytes.fromhex(vector["key"]), bytes.fromhex(vector["iv"])
+    plain, cipher = bytes.fromhex(vector["plain"]), bytes.fromhex(vector["cipher"])
+    options = {"endian": vector["endian"], "mode": vector["mode"], "iv": iv}
+    assert C.xtea_encrypt(plain, key, **options) == cipher
+    assert C.xtea_decrypt(cipher, key, **options) == plain
 
 
-@pytest.mark.parametrize("key,plain,cipher", V.XTEA_BE)
-def test_xtea_published_vectors_big_endian(key, plain, cipher):
-    assert C.xtea_encrypt(plain, key) == cipher
-    assert C.xtea_decrypt(cipher, key) == plain
-
-
-@pytest.mark.parametrize("key,plain,cipher", V.XTEA_LE)
-def test_xtea_published_vectors_little_endian(key, plain, cipher):
-    assert C.xtea_encrypt(plain, key, endian="little") == cipher
-    assert C.xtea_decrypt(cipher, key, endian="little") == plain
+@pytest.mark.parametrize("endian", ["big", "little"])
+@pytest.mark.parametrize("mode", ["ecb", "cbc"])
+def test_tea_matches_the_reference_algorithm(endian, mode):
+    """No reference package implements the original TEA: ``tests/_reference.py`` transcribes the published algorithm."""
+    rng = random.Random(f"tea-{endian}-{mode}")
+    for _ in range(20):
+        key = bytes(rng.randrange(256) for _ in range(16))
+        iv = bytes(rng.randrange(256) for _ in range(8))
+        plain = bytes(rng.randrange(256) for _ in range(8 * rng.randint(1, 5)))
+        cycles = rng.choice((32, 32, 16, 64, 1))
+        delta = rng.choice((C.TEA_DELTA, C.TEA_DELTA, rng.randrange(1 << 32)))
+        cbc_iv = iv if mode == "cbc" else b""
+        expected = R.tea(plain, key, endian=endian, cbc_iv=cbc_iv, cycles=cycles, delta=delta)
+        options = {"endian": endian, "mode": mode, "iv": iv, "delta": delta}
+        assert C.tea_encrypt(plain, key, cycles, **options) == expected
+        assert C.tea_decrypt(expected, key, cycles, **options) == plain
+        assert R.tea(expected, key, decrypt=True, endian=endian, cbc_iv=cbc_iv, cycles=cycles, delta=delta) == plain
 
 
 def test_tea_family_variants_round_trip():
@@ -251,9 +254,10 @@ def test_tea_family_variants_round_trip():
             secret = encrypt(plain, key, rounds, delta=delta, endian=endian)
             assert decrypt(secret, key, rounds, delta=delta, endian=endian) == plain
     # round count and delta matter
-    key, plain, cipher = V.XTEA_BE[3]
-    assert C.xtea_encrypt(plain, key, 16) != cipher
-    assert C.tea_encrypt(plain, key, delta=0x12345678) != V.TEA_BE[3][2]
+    vector = XTEA[0]
+    key, plain, cipher = (bytes.fromhex(vector[name]) for name in ("key", "plain", "cipher"))
+    assert C.xtea_encrypt(plain, key, 16, endian=vector["endian"]) != cipher
+    assert C.tea_encrypt(plain, key, delta=0x12345678) != C.tea_encrypt(plain, key)
 
 
 def test_tea_validation():
@@ -358,34 +362,26 @@ def test_slice_bytes_uses_python_semantics():
 
 
 # ---------------------------------------------------------------------------
-# Base64 / Base32 / hex (RFC 4648)
+# Base64 / Base32 / hex (checked against Python's own base64 module)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("plain,encoded", V.BASE64_RFC4648)
-def test_base64_rfc4648_vectors(plain, encoded):
+PREFIXES = [b"string-decoder"[:size] for size in range(0, 15)]
+
+
+@pytest.mark.parametrize("plain", PREFIXES, ids=lambda plain: f"{len(plain)}-bytes")
+def test_base_codecs_match_the_standard_library_for_every_padding_length(plain):
+    encoded = base64.b64encode(plain)
     assert C.base64_encode(plain) == encoded
-    assert C.base64_decode(encoded) == plain
-    assert C.base64_decode(encoded.rstrip(b"=")) == plain
-
-
-@pytest.mark.parametrize("plain,encoded", V.BASE32_RFC4648)
-def test_base32_rfc4648_vectors(plain, encoded):
+    assert C.base64_decode(encoded) == plain and C.base64_decode(encoded.rstrip(b"=")) == plain
+    encoded = base64.b32encode(plain)
     assert C.base32_encode(plain) == encoded
-    assert C.base32_decode(encoded) == plain
-    assert C.base32_decode(encoded.rstrip(b"=")) == plain
-
-
-@pytest.mark.parametrize("plain,encoded", V.BASE32HEX_RFC4648)
-def test_base32hex_rfc4648_vectors(plain, encoded):
+    assert C.base32_decode(encoded) == plain and C.base32_decode(encoded.rstrip(b"=")) == plain
+    encoded = base64.b32hexencode(plain)
     assert C.base32_encode(plain, C.HEX_BASE32) == encoded
     assert C.base32_decode(encoded, C.HEX_BASE32) == plain
-
-
-@pytest.mark.parametrize("plain,encoded", V.BASE16_RFC4648)
-def test_base16_rfc4648_vectors(plain, encoded):
+    encoded = base64.b16encode(plain)
     assert C.hex_encode(plain) == encoded.lower()
-    assert C.hex_decode(encoded) == plain
-    assert C.hex_decode(encoded.lower()) == plain
+    assert C.hex_decode(encoded) == plain and C.hex_decode(encoded.lower()) == plain
 
 
 def test_base64_custom_alphabet_padding_and_text_input():
@@ -394,10 +390,10 @@ def test_base64_custom_alphabet_padding_and_text_input():
     assert encoded != C.base64_encode(b"hello world")
     assert C.base64_decode(encoded, alphabet) == b"hello world"
     assert C.base64_decode(encoded.decode(), alphabet) == b"hello world"
-    assert C.base64_encode(b"f", pad="") == b"Zg"
-    assert C.base64_encode(b"f", pad=".") == b"Zg.."
-    assert C.base64_decode(b"Zg..", pad=".") == b"f"
-    assert C.base64_decode(b"Zg", pad="") == b"f"
+    assert C.base64_encode(b"s", pad="") == b"cw"
+    assert C.base64_encode(b"s", pad=".") == b"cw.."
+    assert C.base64_decode(b"cw..", pad=".") == b"s"
+    assert C.base64_decode(b"cw", pad="") == b"s"
     assert C.base64_encode(b"\xfb\xff", C.URLSAFE_BASE64) == b"-_8="
     assert C.base64_decode("-_8=", C.URLSAFE_BASE64) == b"\xfb\xff"
     # '=' may be an ordinary character when another padding character is used
@@ -406,24 +402,24 @@ def test_base64_custom_alphabet_padding_and_text_input():
 
 
 def test_base_decoders_ignore_whitespace_and_trailing_nuls():
-    assert C.base64_decode(b" Zm9v\r\nYmFy \t\x00\x00") == b"foobar"
-    assert C.base32_decode(b"MZXW 6YTB\nOI======\x00") == b"foobar"
-    assert C.hex_decode(b"66 6f\n6f\x00") == b"foo"
+    assert C.base64_decode(b" c3Ry\r\naW5n \t\x00\x00") == b"string"
+    assert C.base32_decode(b"ON2H E2LO\nM4======\x00") == b"string"
+    assert C.hex_decode(b"73 74\n72\x00") == b"str"
     # non-zero trailing bits are ignored, as by most decoders
-    assert C.base64_decode(b"Zh==") == b"f"
+    assert C.base64_decode(b"cx==") == b"s"
 
 
 @pytest.mark.parametrize("text,message", [
-    (b"Zm9v!", "invalid base64 character '!' at offset 4"),
-    (b"Z", "truncated"),
-    (b"Zm9vY", "truncated"),
-    (b"Zg=", "padding is wrong"),
-    (b"Zm9v=", "padding is wrong"),
-    (b"Zg===", "padding is wrong"),
-    (b"Zg==Zg==", "invalid base64 character '=' at offset 2"),
+    (b"c3Ry!", "invalid base64 character '!' at offset 4"),
+    (b"c", "truncated"),
+    (b"c3RyY", "truncated"),
+    (b"cw=", "padding is wrong"),
+    (b"c3Ry=", "padding is wrong"),
+    (b"cw===", "padding is wrong"),
+    (b"cw==cw==", "invalid base64 character '=' at offset 2"),
     (b"==", "padding is wrong"),
-    (b"Zm\x009v", "invalid base64 character 0x00 at offset 2"),
-    ("Zm9vé", "non-ASCII"),
+    (b"c3\x00Ry", "invalid base64 character 0x00 at offset 2"),
+    ("c3Ryé", "non-ASCII"),
 ])
 def test_base64_rejects_malformed_text(text, message):
     with pytest.raises(ParseError) as info:
@@ -431,8 +427,8 @@ def test_base64_rejects_malformed_text(text, message):
     assert message in str(info.value)
 
 
-@pytest.mark.parametrize("text", [b"M", b"MZX", b"MZXW6Y", b"MY=", b"MZXW6YTB========", b"MY======MY======",
-                                  b"MY1=====", b"my======"])
+@pytest.mark.parametrize("text", [b"O", b"ON2", b"ON2HE2", b"OM=", b"ON2HE2LO========", b"OM======OM======",
+                                  b"OM1=====", b"om======"])
 def test_base32_rejects_malformed_text(text):
     with pytest.raises(ParseError):
         C.base32_decode(text)
@@ -457,14 +453,14 @@ def test_hex_decode_rejects_malformed_text():
 ])
 def test_base64_alphabet_and_padding_validation(alphabet, pad):
     with pytest.raises(CipherError):
-        C.base64_decode(b"Zg==", alphabet, pad=pad)  # type: ignore[arg-type]
+        C.base64_decode(b"cw==", alphabet, pad=pad)  # type: ignore[arg-type]
     with pytest.raises(CipherError):
-        C.base64_encode(b"f", alphabet, pad=pad)  # type: ignore[arg-type]
+        C.base64_encode(b"s", alphabet, pad=pad)  # type: ignore[arg-type]
 
 
 def test_base32_alphabet_validation_and_zbase32_round_trip():
     with pytest.raises(CipherError):
-        C.base32_decode(b"MY", C.STD_BASE32[:-1])
+        C.base32_decode(b"OM", C.STD_BASE32[:-1])
     data = b"\x00\x01\xfe\xffzbase"
     assert C.base32_decode(C.base32_encode(data, C.ZBASE32, pad=""), C.ZBASE32, pad="") == data
 

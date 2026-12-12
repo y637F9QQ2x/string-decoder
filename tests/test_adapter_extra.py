@@ -3,12 +3,19 @@ placeholders, safe patching, tags, names, stored results, bindings and the decod
 
 from __future__ import annotations
 
+import json
+import random
+import threading
+import time
+
 import pytest
 
 import binaryninja as bn
 from string_decoder import bn_adapter as A
 from string_decoder.core import ciphers as C
+from string_decoder.core import table as core_table
 from string_decoder.core.errors import ParseError
+from string_decoder.core.extract import MAX_STRING_BYTES
 from string_decoder.core.recipe import parse_recipe
 from string_decoder.core.refs import ArgRef, MemRef
 
@@ -44,6 +51,13 @@ def view(size: int = 0x800) -> bn.BinaryView:
 def ok(decoded):
     assert decoded.outcome.error is None, decoded.outcome.error
     return decoded.outcome
+
+
+def edit_state(bv, key, change):
+    """Change the payload of stored versioned state in place (as a damaged database would hold it)."""
+    document = json.loads(bv.metadata[key])
+    change(document["data"])
+    bv.metadata[key] = json.dumps(document)
 
 
 # ---------------------------------------------------------------------------
@@ -468,8 +482,7 @@ def test_stored_results_bindings_and_inputs():
     assert A.load_bindings(bv)[decryptor.start]["pipeline"] == XOR.config
     with pytest.raises(ParseError):
         A.store_binding(bv, decryptor.start, {"pipeline": "x"})
-    bv.metadata[A.BINDINGS_KEY]["zz"] = {}
-    bv.metadata[A.BINDINGS_KEY]["10"] = {"pipeline": []}
+    edit_state(bv, A.BINDINGS_KEY, lambda data: data.update({"zz": {}, "10": {"pipeline": []}}))
     assert list(A.load_bindings(bv)) == [decryptor.start]
     A.store_inputs(bv, {"recipe": "not", "skip": [1], "pointer": 2})
     assert A.load_inputs(bv) == {"recipe": "not", "pointer": 2}
@@ -491,3 +504,270 @@ def test_inline_strings_can_be_turned_off():
     bv.view_type = "NoInline"
     A.apply_results(bv, [A.decode_at(bv, BASE, XOR, A.StringSource())], A.ApplyOptions(inline_strings=False))
     assert A.decoded_string_at(bv, BASE) is None
+
+
+# ---------------------------------------------------------------------------
+# versioned per-view state (real Binary Ninja metadata holds no None and keeps integers unsigned)
+# ---------------------------------------------------------------------------
+
+def test_the_fake_metadata_behaves_like_binary_ninja():
+    bv = view()
+    for value in (None, {"a": None}, [1, None], {"a": [object()]}):
+        with pytest.raises(ValueError):
+            bv.store_metadata("key", value)
+    bv.store_metadata("key", {"length": -1, "flag": True, "items": (1, 2)})
+    assert bv.query_metadata("key") == {"length": (1 << 64) - 1, "flag": True, "items": [1, 2]}
+
+
+def test_results_bindings_and_inputs_survive_real_metadata():
+    bv, decryptor, caller = calls_view()
+    bv.add_call(caller, 0x3010, decryptor.start, [BASE, 12])
+    bv.add_call(caller, 0x3020, decryptor.start, [None, 12])  # fails: its record has no text, encoding or address
+    results, _ = A.decode_call_sites(bv, decryptor, XOR, pointer_index=0, length_index=1, recipe="xor")
+    A.apply_results(bv, results)
+    assert isinstance(bv.metadata[A.RESULTS_KEY], str)
+    good, failed = A.load_results(bv)
+    assert good["error"] is None and good["text"] == "kernel32.dll"
+    assert isinstance(failed["error"], str) and failed["text"] is None and failed["address"] is None
+    binding = {"pipeline": XOR.config, "threshold": 0.5, "terminator": "auto",
+               "options": {"pointer_index": 0, "length_index": None, "length_delta": -2},
+               "source": {"layout": "cstring", "length": None, "max_length": 64},
+               "table": {"base": BASE, "kind": "pointers", "blob": None}}
+    A.store_binding(bv, decryptor.start, binding)
+    assert A.load_bindings(bv) == {decryptor.start: binding}
+    A.store_inputs(bv, {"length_arg": -1, "pointer": 0, "recipe": "not"})
+    assert A.load_inputs(bv) == {"length_arg": -1, "pointer": 0, "recipe": "not"}
+    assert A.decoded_string_at(bv, BASE) == ("kernel32.dll", 12)
+    assert A.count_annotations(bv).comments == 2
+    document = json.loads(bv.metadata[A.INPUTS_KEY])
+    assert document == {"format": A.STATE_FORMAT, "version": A.STATE_VERSION, "data": A.load_inputs(bv)}
+
+
+@pytest.mark.parametrize("stored", [
+    "{not json", "[" * 100_000, json.dumps({"format": "other", "version": 1, "data": {"a": 1}}),
+    json.dumps({"format": A.STATE_FORMAT, "version": 2, "data": {"a": 1}}),
+    json.dumps({"format": A.STATE_FORMAT, "version": True, "data": {"a": 1}}),
+    json.dumps([A.STATE_FORMAT, 1]), json.dumps({"format": A.STATE_FORMAT, "version": 1, "data": "x"}), 5, [1, 2],
+], ids=["corrupt", "too-deep", "other-format", "version-2", "version-true", "not-a-dict", "data-not-a-dict",
+        "number", "list"])
+def test_stored_state_loaders_tolerate_damage_and_unknown_versions(stored):
+    bv = view()
+    bv.view_type = "Damaged"
+    for key in (A.RESULTS_KEY, A.BINDINGS_KEY, A.INPUTS_KEY, A.DECODED_KEY, A.METADATA_KEY):
+        bv.metadata[key] = stored
+    assert A.load_results(bv) == [] and A.results_truncated(bv) == 0
+    assert A.load_bindings(bv) == {} and A.load_inputs(bv) == {}
+    assert A._parse_decoded(A._load_state(bv, A.DECODED_KEY)) == {}
+    assert A.load_record(bv).size() == 0
+
+
+def test_unversioned_state_of_the_first_release_is_still_read():
+    bv = view()
+    bv.metadata[A.RESULTS_KEY] = {"records": [{"address": "0x1000", "text": "x"}], "total": 1}
+    bv.metadata[A.BINDINGS_KEY] = {"2000": {"pipeline": [], "options": {"pointer_index": 0}}}
+    bv.metadata[A.INPUTS_KEY] = {"recipe": "not"}
+    bv.metadata[A.METADATA_KEY] = {"data": [BASE]}
+    assert A.load_results(bv) == [{"address": "0x1000", "text": "x"}]
+    assert list(A.load_bindings(bv)) == [0x2000] and A.load_inputs(bv) == {"recipe": "not"}
+    assert A.load_record(bv).data == {BASE}
+    A.store_inputs(bv, {"layout": "cstring"})  # an update rewrites it as versioned state
+    assert json.loads(bv.metadata[A.INPUTS_KEY])["data"] == {"recipe": "not", "layout": "cstring"}
+
+
+def test_decoded_strings_from_a_crafted_database_are_escaped_and_clamped():
+    parsed = A._parse_decoded({"1000": ["\u202etext", 2 ** 63], "2000": ["x", True], "3000": ["C:\\\\Windows\\n", 5]})
+    assert parsed == {0x1000: ("\\u202etext", MAX_STRING_BYTES), 0x3000: ("C:\\\\Windows\\n", 5)}
+
+
+def test_stored_results_have_a_size_budget(monkeypatch):
+    monkeypatch.setattr(A, "MAX_STORED_BYTES", 1024)
+    data = b"".join(enc(bytes([0x41 + number]) * 299) + b"\x00" for number in range(10))
+    bv = bn.BinaryView(data, start=BASE)
+    results = [A.decode_range(bv, BASE + 300 * number, 299, XOR) for number in range(10)]
+    A.apply_results(bv, results, A.ApplyOptions(preview=True))
+    records = A.load_results(bv)
+    assert len(records) == 10
+    assert records[0]["text"] == "A" * 299 and records[0]["output_hex"] == (b"A" * 299).hex()
+    assert A.STORED_TRUNCATED_WARNING not in records[0]["warnings"]
+    for number, record in enumerate(records[1:], 1):
+        assert A.STORED_TRUNCATED_WARNING in record["warnings"] and record["output_hex"] == ""
+        assert record["text"] == chr(0x41 + number) * 200
+    assert A.results_truncated(bv) == 9
+
+
+def test_decoded_string_cache_is_bounded_and_reloads_evicted_views():
+    views = []
+    for number in range(10):
+        bv = view()
+        bv.view_type = f"Bounded{number}"
+        A.apply_results(bv, [A.decode_range(bv, BASE, 12, XOR)])
+        views.append(bv)
+    assert len(A._DECODED_CACHE) <= A.MAX_CACHED_VIEWS
+    assert A._view_key(views[0]) not in A._DECODED_CACHE
+    assert A.decoded_string_at(views[0], BASE) == ("kernel32.dll", 12)  # read from its metadata again
+    assert A._view_key(views[0]) in A._DECODED_CACHE and len(A._DECODED_CACHE) <= A.MAX_CACHED_VIEWS
+
+
+def test_concurrent_updates_of_decoded_strings_keep_both():
+    class SlowView(bn.BinaryView):
+        def query_metadata(self, key):
+            try:
+                return super().query_metadata(key)
+            finally:
+                time.sleep(0.05)  # widen the window between reading and writing the state
+
+    bv = SlowView(bytes(16), start=BASE)
+    bv.view_type = "Concurrent"
+    threads = [threading.Thread(target=A._store_decoded, args=(bv, {address: ("x", 1)}))
+               for address in (BASE, BASE + 4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert set(A._parse_decoded(A._load_state(bv, A.DECODED_KEY))) == {BASE, BASE + 4}
+
+
+# ---------------------------------------------------------------------------
+# symbol names, wrappers, table limits and cancellation, stack strings
+# ---------------------------------------------------------------------------
+
+def test_symbol_words_are_scanned_in_windows(monkeypatch):
+    def whole(text):
+        return A._SYMBOL_CHARS.sub("_", text).strip("_")[:40].rstrip("_")
+
+    monkeypatch.setattr(A, "_SYMBOL_WINDOW", 7)
+    rng = random.Random(2024)
+    alphabet = "abcXYZ019 __-./\\\x00\x01\u00e9\u4e2d\U0001f600"
+    for _ in range(2000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 120)))
+        assert A._symbol_words(text) == whole(text), repr(text)
+    assert A._symbol_words("\x01" * 10000 + "hello world") == "hello_world"
+    assert A._symbol_words("") == "" and A._symbol_words("___") == ""
+    assert A._symbol_name(view(), "kernel32.dll", BASE) == "str_kernel32_dll"
+
+
+def wrapper_view():
+    bv, decryptor, caller = calls_view()
+    wrapper = bv.add_function(0x2400, "decrypt_wrapper")
+    parameter = bn.Variable(bn.VariableSourceType.RegisterVariableSourceType, 1, "arg1")
+    wrapper.parameter_vars = [parameter]
+    for address in (0x2410, 0x2420, 0x2430):  # three decryptor calls that pass the wrapper's parameter on
+        bv.add_call(wrapper, address, decryptor.start, [None])
+        mlil_call(wrapper, address, [bn.MediumLevelILInstruction(OP.MLIL_VAR, src=parameter)])
+    for address in (0x3010, 0x3020, 0x3030, 0x3040):
+        bv.add_call(caller, address, wrapper.start, [BASE])
+    queried = []
+    original = bv.get_callers
+
+    def get_callers(address):
+        queried.append(address)
+        return original(address)
+
+    bv.get_callers = get_callers  # type: ignore[method-assign]
+    return bv, decryptor, wrapper, queried
+
+
+def test_wrapper_expansion_is_memoised_capped_and_cancellable(monkeypatch):
+    bv, decryptor, wrapper, queried = wrapper_view()
+    mask = A._address_mask(bv)
+    sites = A.call_sites(bv, decryptor)
+    expanded = A._expand_wrappers(bv, sites, 0, mask)
+    assert len(expanded) == 12 and queried.count(wrapper.start) == 1
+    assert [site.address for site in expanded] == sorted(site.address for site in expanded)
+    results, cancelled = A.decode_call_sites(bv, decryptor, XOR, terminator="nul")
+    assert not cancelled and len(results) == 12 and all(item.outcome.text == "kernel32.dll" for item in results)
+    del queried[:]
+    assert A._expand_wrappers(bv, sites, 0, mask, should_cancel=lambda: True) == []
+    assert wrapper.start not in queried
+    assert A.decode_call_sites(bv, decryptor, XOR, should_cancel=lambda: True) == ([], True)
+    assert A.call_site_strings(bv, decryptor, A.CallOptions(0), A.StringSource(), should_cancel=lambda: True) == ([], 0)
+    monkeypatch.setattr(A, "MAX_CALL_SITES", 5)
+    capped = A._expand_wrappers(bv, A.call_sites(bv, decryptor), 0, mask)
+    assert len(capped) <= 5
+    assert any("more than 5 call sites through wrappers" in line for level, line, _ in bn.LOG if level == "warn")
+
+
+def test_table_records_respect_the_entry_limit(monkeypatch):
+    monkeypatch.setattr(core_table, "MAX_ENTRIES", 4)
+    bv = view()
+    six = A.decode_selection_table(bv, BASE + 0x100, 24, XOR, "pointers")
+    assert len(six) == 1 and "at most 4 entries, got 6" in six[0].outcome.error
+    four = A.decode_selection_table(bv, BASE + 0x100, 16, XOR, "pointers", terminator="nul")
+    assert len(four) == 4 and four[0].outcome.text == "kernel32.dll"
+    assert not any("at most" in (item.outcome.error or "") for item in four)
+
+
+def test_table_decoding_can_be_cancelled():
+    data = bytearray(0x2000)
+    data[0x1800:0x180D] = enc(b"kernel32.dll") + b"\x00"
+    for offset in range(0, 0x1000, 4):
+        data[offset:offset + 4] = (BASE + 0x1800).to_bytes(4, "little")
+    bv = bn.BinaryView(bytes(data), start=BASE)
+    polls = []
+    progress = []
+
+    def cancel_after_ten():
+        polls.append(1)
+        return len(polls) > 10
+
+    results = A.decode_selection_table(bv, BASE, 0x1000, XOR, "pointers", terminator="nul",
+                                       should_cancel=cancel_after_ten,
+                                       progress=lambda done, total: progress.append((done, total)))
+    assert len(results) in (10, 11) and results[0].outcome.text == "kernel32.dll"
+    assert progress[0] == (0, 1024)
+    data[0x1000:0x100E] = enc(b"one\x00two\x00three\x00")
+    bv = bn.BinaryView(bytes(data), start=BASE)
+    for kind in ("nul_decoded", "nul"):
+        assert A.decode_selection_table(bv, BASE + 0x1000, 14, XOR, kind, should_cancel=lambda: True) == []
+
+
+def test_stack_bytes_forget_bytes_overwritten_by_non_constants():
+    bv, decryptor, caller = calls_view()
+    stack = bn.VariableSourceType.StackVariableSourceType
+
+    def store(index, offset, size, source, field=None):
+        operation = OP.MLIL_SET_VAR if field is None else OP.MLIL_SET_VAR_FIELD
+        return bn.MediumLevelILInstruction(operation, dest=bn.Variable(stack, offset), size=size, instr_index=index,
+                                           offset=field or 0, src=source)
+
+    def constant(value):
+        return bn.MediumLevelILInstruction(OP.MLIL_CONST, constant=value)
+
+    call = bn.MediumLevelILInstruction(OP.MLIL_CALL, params=[], instr_index=9)
+    bn.MediumLevelILBasicBlock(0, [
+        store(1, -0x20, 4, constant(int.from_bytes(enc(b"cmd."), "little"))),
+        store(2, -0x20, 3, constant(int.from_bytes(enc(b"exe"), "little")), field=4),
+        store(3, -0x20, 4, bn.MediumLevelILInstruction(OP.MLIL_VAR)),  # overwritten by a register value
+        call,
+    ])
+    caller.mlil_calls[0x3010] = call
+    bv.add_call(caller, 0x3010, decryptor.start, [bn.RegisterValue(-0x20, 0, VT.StackFrameOffset)])
+    site = A.CallSite(caller, 0x3010)
+    assert A.stack_bytes(site, -0x20) == b""
+    assert A.stack_bytes(site, -0x1C) == enc(b"exe")  # the bytes after the overwritten range are still known
+    results, _ = A.decode_call_sites(bv, decryptor, XOR)
+    assert "no constant stores to it were found" in results[0].outcome.error
+    # a store wider than a constant can be clears what it covers too
+    wide = bn.MediumLevelILInstruction(OP.MLIL_CALL, params=[], instr_index=9)
+    bn.MediumLevelILBasicBlock(0, [store(1, -0x20, 4, constant(0x41414141)), store(2, -0x24, 32, constant(0)), wide])
+    caller.mlil_calls[0x3020] = wide
+    assert A.stack_bytes(A.CallSite(caller, 0x3020), -0x20) == b""
+
+
+def test_dominating_blocks_are_replayed_in_dominator_order():
+    bv, decryptor, caller = calls_view()
+    stack = bn.VariableSourceType.StackVariableSourceType
+
+    def store(index, text):
+        return bn.MediumLevelILInstruction(OP.MLIL_SET_VAR, dest=bn.Variable(stack, -0x20), size=4, instr_index=index,
+                                           src=bn.MediumLevelILInstruction(
+                                               OP.MLIL_CONST, constant=int.from_bytes(text, "little")))
+
+    entry = bn.MediumLevelILBasicBlock(5, [store(1, b"AAAA")])  # runs first although its start index is higher
+    middle = bn.MediumLevelILBasicBlock(2, [store(2, b"BBBB")])
+    call = bn.MediumLevelILInstruction(OP.MLIL_CALL, params=[], instr_index=9)
+    block = bn.MediumLevelILBasicBlock(7, [call])
+    middle.dominators = [entry, middle]
+    block.dominators = [middle, entry, block]
+    caller.mlil_calls[0x3010] = call
+    assert A.stack_bytes(A.CallSite(caller, 0x3010), -0x20) == b"BBBB"

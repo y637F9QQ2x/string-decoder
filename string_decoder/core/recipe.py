@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Sequence, Tuple, Union
 
 from . import ciphers
-from .derive import DERIVATIONS, derive
+from .derive import DERIVATIONS, MAX_ARGUMENTS, MAX_DERIVATION_WORK, USAGE, cost, derive
 from .errors import ParseError
 from .pipeline import MAX_STEPS, NAMED_BASE32, NAMED_BASE64, ParamSpec, TransformPipeline, make_step, step_spec
 from .refs import ArgRef, DataSlice, MemRef, format_ref, parse_ref
@@ -61,6 +61,8 @@ _RADIX = MappingProxyType({"0x": 16, "0o": 8, "0b": 2})
 
 Token = Tuple[str, Any, int]  # (kind, value, offset); kinds: name int str bytes ref punct eof
 MAX_DERIVATION_DEPTH = 4
+#: Key derivations in one recipe (nested ones included).
+MAX_DERIVATIONS = 16
 _REF_CHARS = frozenset(string.ascii_letters + string.digits + "_$@:[]-")
 
 
@@ -195,6 +197,9 @@ class _Parser:
     def __init__(self, tokens: List[Token]) -> None:
         self._tokens = tokens
         self._index = 0
+        # key derivations run while the recipe is parsed: their number and total work are bounded
+        self._derivations = 0
+        self._work = 0
 
     def _peek(self) -> Token:
         return self._tokens[self._index]
@@ -278,13 +283,23 @@ class _Parser:
         raise ParseError(f"expected a value at offset {offset}, found {_describe(token)}")
 
     def _derivation(self, name: str, offset: int, depth: int) -> bytes:
+        """Parse the arguments of a key derivation and evaluate it.
+
+        Surplus arguments are rejected before they are evaluated (they may be
+        derivations themselves), and the work of every derivation is added up
+        before it runs: the recipe is parsed on the UI thread.
+        """
         if depth >= MAX_DERIVATION_DEPTH:
             raise ParseError(f"key derivations are nested more than {MAX_DERIVATION_DEPTH} levels (offset {offset})")
+        self._derivations += 1
+        if self._derivations > MAX_DERIVATIONS:
+            raise ParseError(f"a recipe may hold at most {MAX_DERIVATIONS} key derivations (offset {offset})")
         self._next()
         args: List[Any] = []
+        limit = min(MAX_ARGUMENTS[name], MAX_ARGS)
         while not self._is_punct(")"):
-            if len(args) >= MAX_ARGS:
-                raise ParseError(f"{name}() has more than {MAX_ARGS} arguments (offset {offset})")
+            if len(args) >= limit:
+                raise ParseError(f"{USAGE[name]}; more than {limit} argument(s) given (offset {offset})")
             argument = self._value(depth + 1)
             if isinstance(argument, (ArgRef, MemRef, DataSlice)):
                 raise ParseError(f"{name}() needs constant arguments, not {format_ref(argument)} (offset {offset})")
@@ -294,6 +309,10 @@ class _Parser:
             self._next()
         self._expect_punct(")")
         try:
+            self._work += cost(name, args)
+            if self._work > MAX_DERIVATION_WORK:
+                raise ParseError("key derivations in one recipe exceed the work limit (together at most one "
+                                 f"pbkdf2() with {MAX_DERIVATION_WORK // 64:,} iterations and 1024 bytes of md5)")
             return derive(name, args)
         except ParseError as exc:
             raise ParseError(f"{exc} (offset {offset})") from None

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import random
 
 import pytest
@@ -11,8 +10,7 @@ from string_decoder.core import ciphers as C
 from string_decoder.core import profiles as PR
 from string_decoder.core.errors import ParseError
 from string_decoder.core.profiles import (
-    DecoderProfile, dumps_profiles, find_profile, load_profiles, loads_profiles, merge_profiles, remove_profile,
-    save_profiles,
+    DecoderProfile, dumps_profiles, find_profile, loads_profiles, merge_profiles, remove_profile,
 )
 from string_decoder.core.scoring import DEFAULT_THRESHOLD
 
@@ -168,63 +166,6 @@ def test_json_depth_scanner_ignores_strings():
     assert PR._json_depth("") == 0
 
 
-def test_save_and_load_files(tmp_path):
-    path = tmp_path / "nested" / "dir" / "profiles.json"
-    profiles = sample_profiles()
-    save_profiles(str(path), profiles)
-    assert load_profiles(str(path)) == profiles
-    assert sorted(os.listdir(path.parent)) == ["profiles.json"]  # no temporary files left behind
-    with open(path, "rb") as handle:
-        assert handle.read() == dumps_profiles(profiles).encode("utf-8")
-    save_profiles(str(path), profiles[:1])
-    assert load_profiles(str(path)) == profiles[:1]
-    assert load_profiles(str(tmp_path / "missing.json")) == []
-    with pytest.raises(FileNotFoundError):
-        load_profiles(str(tmp_path / "missing.json"), missing_ok=False)
-    broken = tmp_path / "broken.json"
-    broken.write_text("{not json", encoding="utf-8")
-    with pytest.raises(ParseError):
-        load_profiles(str(broken))
-
-
-def test_failed_save_keeps_the_old_file(tmp_path, monkeypatch):
-    path = tmp_path / "profiles.json"
-    save_profiles(str(path), sample_profiles()[:1])
-    original = path.read_bytes()
-
-    def failing_replace(source, target):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(PR.os, "replace", failing_replace)
-    with pytest.raises(OSError):
-        save_profiles(str(path), sample_profiles())
-    assert path.read_bytes() == original
-    assert sorted(os.listdir(tmp_path)) == ["profiles.json"]
-
-    real_unlink = os.unlink
-    leftovers = []
-
-    def failing_unlink(target):
-        leftovers.append(target)
-        raise OSError("locked")
-
-    monkeypatch.setattr(PR.os, "unlink", failing_unlink)
-    with pytest.raises(OSError) as info:
-        save_profiles(str(path), sample_profiles())
-    assert "disk full" in str(info.value)  # the original error is raised, not the cleanup error
-    assert path.read_bytes() == original
-    for leftover in leftovers:
-        real_unlink(leftover)
-
-
-def test_oversized_file_is_rejected(tmp_path, monkeypatch):
-    path = tmp_path / "big.json"
-    path.write_bytes(b" " * 100)
-    monkeypatch.setattr(PR, "MAX_FILE_BYTES", 50)
-    with pytest.raises(ParseError):
-        load_profiles(str(path))
-
-
 def test_merge_remove_find():
     a, b, c = sample_profiles()
     renamed = DecoderProfile.from_recipe("XOR 55", "xor_single(0x56)")
@@ -288,3 +229,12 @@ def test_fuzz_random_json_only_raises_parse_errors():
             loads_profiles(json.dumps(value))
         except ParseError:
             pass
+
+
+def test_a_profile_with_a_removed_step_explains_why_the_file_is_not_read():
+    document = {"format": "string-decoder-profiles", "version": 1, "profiles": [
+        {"name": "b91", "description": "", "scoring_threshold": 0.5, "cipher_config": [{"name": "base91_decode"}]},
+    ]}
+    with pytest.raises(ParseError) as info:
+        loads_profiles(json.dumps(document))
+    assert "base91_decode" in str(info.value) and "no longer available" in str(info.value)

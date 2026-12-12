@@ -172,3 +172,23 @@ def test_correct_key_outranks_wrong_keys():
         secret = C.xor_single(plain, key)
         scores = {candidate: score_plaintext(C.xor_single(secret, candidate)) for candidate in range(256)}
         assert max(scores, key=lambda candidate: (scores[candidate], -candidate)) == key
+
+
+def test_english_statistics_are_derived_from_the_built_in_sample_text():
+    """No external frequency table: the letter and letter-pair statistics come from ``textmodel.PROSE``."""
+    from collections import Counter
+
+    from string_decoder.core import scoring as S
+    from string_decoder.core.textmodel import CORPUS, PROSE
+
+    assert CORPUS.startswith(PROSE)
+    letters = Counter(char for char in PROSE.lower() if "a" <= char <= "z")
+    total = sum(letters.values()) + 13
+    for letter in "abcdefghijklmnopqrstuvwxyz":
+        assert ENGLISH_LETTER_FREQUENCIES[letter] == round(100.0 * (letters[letter] + 0.5) / total, 3), letter
+    assert max(ENGLISH_LETTER_FREQUENCIES, key=ENGLISH_LETTER_FREQUENCIES.get) == "e"
+    assert {"th", "he", "in", "er", "on"} <= ENGLISH_BIGRAMS
+    assert 0.4 < S.ENGLISH_BIGRAM_SHARE < 0.8
+    with open(S.__file__, encoding="utf-8") as handle:
+        source = handle.read()
+    assert "Lewand" not in source and "Norvig" not in source

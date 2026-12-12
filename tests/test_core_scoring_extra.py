@@ -87,7 +87,7 @@ def test_scripts():
 
 @pytest.mark.parametrize("text,kinds", [
     ("https://example.com/x", {"url"}),
-    ("C:" + BACKSLASH + "Users", {"path"}),
+    ("C:" + BACKSLASH + "Data", {"path"}),
     ("%APPDATA%" + BACKSLASH + "x", {"path", "word"}),
     ("HKEY_LOCAL_MACHINE", {"registry"}),
     ("update.exe", {"file"}),

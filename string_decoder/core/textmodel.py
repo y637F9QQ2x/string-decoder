@@ -2,8 +2,11 @@
 
 A smoothed character bigram model is trained, when the module is imported,
 on :data:`CORPUS`: a few kilobytes of the kinds of text that encrypted
-strings in programs decode to - English messages, Windows API, DLL, path,
-registry, URL, HTTP and command-line strings.  Letters are case-folded
+strings in programs decode to - English messages (:data:`PROSE`), Windows
+API, DLL, path, registry, URL, HTTP and command-line strings.  The text was
+written for this module, apart from the public-domain lines named at
+:data:`PROSE` and the program, module and API names themselves; no external
+word list or frequency table is used.  Letters are case-folded
 (a separate model of upper/lower-case transitions handles case), every digit
 is one symbol, common punctuation characters are symbols of their own and
 any other printable ASCII character shares one symbol.
@@ -32,6 +35,7 @@ import re
 from typing import List, Optional, Sequence, Tuple
 
 __all__ = (
+    "PROSE",
     "CORPUS",
     "SYMBOL_COUNT",
     "BYTE_LOGPROB",
@@ -48,26 +52,35 @@ __all__ = (
     "known_word_share",
 )
 
-#: Training text: typical plaintexts of encrypted strings (case is kept for the case model).
-CORPUS = r"""
-The system cannot find the file specified. Access is denied. The parameter is incorrect.
+#: English sentences of the kind encrypted strings decode to (errors, prompts, notes), written for this
+#: corpus, plus two traditional pangrams and the opening of Charles Dickens's "A Tale of Two Cities" (1859,
+#: public domain).  :mod:`.scoring` derives its English letter and letter-pair statistics from this text.
+PROSE = r"""
+The file could not be found at the given path. You do not have permission to open this folder.
+One of the parameters is not valid. The operation finished without any errors.
 Failed to connect to the server. Please check your network connection and try again later.
-An error occurred while processing your request. The operation completed successfully.
+Something went wrong while handling your request. The settings file could not be read.
 Unable to open the configuration file for reading. Invalid user name or password.
-The service did not respond to the start or control request in a timely fashion.
-Could not allocate memory for the buffer. The process cannot access the file because it is being used
-by another process. Do you want to save the changes before closing the document? Insert the disk and
-press any key to continue. Downloading update, please wait. Installation finished. Restart required.
+The service did not answer the start request in time and was stopped.
+Could not allocate memory for the buffer. The file is locked because another process is still using
+it. Save the changes to the document before closing it? Insert the disk, then press a key to go on.
+Downloading update, please wait. Installation finished. Restart required.
 Your files have been encrypted. To restore them, follow the instructions in the text file on your desktop.
-Connection timed out. Host not found. The remote server returned an error: (404) Not Found.
+Connection timed out. Host not found. The server answered with an error: 404 Not Found.
 Debugger detected, exiting. Running inside a virtual machine. Sandbox environment found.
 The quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly.
-Select the folder where you want to install the program and click Next to continue.
-This program must be run under Windows. Check for updates automatically every day.
+Choose the folder for the program files and click Next to continue the setup.
+This program needs a newer version of Windows. Check for updates automatically every day.
 Enter the license key that came with the product. The trial period has expired.
 Settings were saved. Loading modules and initializing the engine. Session closed by the peer.
 It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of
 foolishness, it was the epoch of belief, it was the epoch of incredulity, it was the season of light.
+"""
+
+#: Training text: :data:`PROSE` and the other typical plaintexts of encrypted strings (case is kept for the
+#: case model).  Module, API, registry and file names are the identifiers programs use; the paths, URLs,
+#: commands and protocol lines are made-up examples.
+CORPUS = PROSE + r"""
 kernel32.dll ntdll.dll user32.dll advapi32.dll ws2_32.dll wininet.dll winhttp.dll shell32.dll ole32.dll
 oleaut32.dll crypt32.dll msvcrt.dll urlmon.dll iphlpapi.dll psapi.dll shlwapi.dll gdi32.dll rpcrt4.dll
 secur32.dll netapi32.dll dnsapi.dll bcrypt.dll userenv.dll version.dll dbghelp.dll mscoree.dll amsi.dll
@@ -95,7 +108,7 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender
 HKEY_CURRENT_USER\Software\Classes\mscfile\shell\open\command
 C:\Windows\System32\cmd.exe C:\Windows\SysWOW64\rundll32.exe C:\Windows\explorer.exe
 C:\Program Files\Common Files\System\update.exe C:\ProgramData\Microsoft\svchost.exe
-C:\Users\Public\Documents\config.dat C:\Users\Administrator\AppData\Local\Temp\install.log
+C:\ProgramData\Shared\Documents\config.dat %USERPROFILE%\AppData\Local\Temp\install.log
 %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\loader.lnk %TEMP%\payload.tmp
 %SystemRoot%\system32\drivers\etc\hosts \\.\PhysicalDrive0 \\.\pipe\msagent_12 Global\MutexName
 cmd.exe /c del /f /q %s cmd.exe /c ping 127.0.0.1 -n 3 > nul & del "%s"
@@ -124,10 +137,10 @@ Global\{3F2504E0-4F89-11D3-9A0C-0305E82C3301} Local\SessionMutex
 Microsoft Corporation Windows Update Service Host Process for Windows Services Security Center
 Google Chrome Mozilla Firefox Microsoft Edge Internet Explorer Outlook Thunderbird Telegram Discord
 Login Data Web Data Local State Cookies History Bookmarks Profiles Default Network
-the and for that with this from have not are was but all can will one which their there been when
-who more about would make like time just know take people into year your good some could them see
-other than then now look only come its over think also back after use two how our work first well way
-even new want because any these give day most information system program process service network file
+about after all also and any are back because been but can come could day even file first for from give
+good have how information into its just know like look make more most network new not now one only other
+our over people process program see service some system take than that the their them then there these
+think this time two use want was way well when which who will with work would year your
 """
 
 #: More frequent English and programming words for :data:`VOCABULARY`.

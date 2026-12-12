@@ -6,18 +6,15 @@ import pytest
 
 from string_decoder.core import derive as D
 from string_decoder.core.errors import ParseError
+from string_decoder.core.recipe import parse_recipe
 
-# CryptDeriveKey(hash("secret")) as exported by Windows CryptoAPI (PROV_RSA_AES, PLAINTEXTKEYBLOB).
-WINDOWS = [
-    ("md5", "rc4", 16, "5ebe2294ecd0e0f08eab7690d2a6ee69"),
-    ("sha1", "rc4", 16, "e5e9fa1ba31ecd1ae84f75caaa474f3a"),
-    ("sha1", "rc4", 5, "e5e9fa1ba3"),
-    ("sha1", "aes", 16, "bc91199e2e839eb169c688984e9efdf9"),
-    ("sha1", "aes", 32, "bc91199e2e839eb169c688984e9efdf913b4fb92e6b5885327c942e77f7ac818"),
-    ("md5", "aes", 32, "f3c351bb0d145286c627d573dda55606d23b433ea61f9ad24715e63ba3e8e86d"),
-    ("sha256", "aes", 32, "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"),
-    ("sha256", "aes", 16, "2bb80d537b1da3e38bd30361aa855686"),
-]
+import _vectors as V
+
+# CryptDeriveKey(hash("secret")) exported by Windows CryptoAPI (PROV_RSA_AES, PLAINTEXTKEYBLOB), generated with
+# tools/make_test_vectors.py.
+WINDOWS = [(vector["hash"], vector["cipher"], vector["length"], vector["key"])
+           for vector in V.GENERATED["windows"]["cryptderivekey"]]
+assert {vector["secret"] for vector in V.GENERATED["windows"]["cryptderivekey"]} == {"secret"}
 
 
 @pytest.mark.parametrize("hash_name,cipher,length,expected", WINDOWS)
@@ -31,8 +28,9 @@ def test_hashes_and_pbkdf2():
     assert D.derive("sha1", [b"\x00\x01"]) == hashlib.sha1(b"\x00\x01").digest()
     assert D.derive("sha256", ["x"]) == hashlib.sha256(b"x").digest()
     assert D.derive("sha512", ["x"]) == hashlib.sha512(b"x").digest()
-    # RFC 6070 test vector 2
-    assert D.derive("pbkdf2", ["sha1", "password", "salt", 2, 20]).hex() == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+    for hash_name, iterations, length in (("sha1", 2, 20), ("sha256", 3, 40), ("md5", 1, 16), ("sha512", 5, 100)):
+        expected = hashlib.pbkdf2_hmac(hash_name, b"decoder", b"salt bytes", iterations, length)
+        assert D.derive("pbkdf2", [hash_name, "decoder", "salt bytes", iterations, length]) == expected
     assert D.derive("cryptderivekey", ["SHA1", "secret", 16]).hex() == "e5e9fa1ba31ecd1ae84f75caaa474f3a"
 
 
@@ -55,3 +53,18 @@ def test_derive_validation(name, args, fragment):
     with pytest.raises(ParseError) as info:
         D.derive(name, args)
     assert fragment in str(info.value)
+
+
+def test_hashes_refused_by_the_host_raise_parse_errors(monkeypatch):
+    """On a host in FIPS mode hashlib refuses MD5 and SHA-1 with ValueError."""
+    def refuse(*args, **kwargs):
+        raise ValueError("[digital envelope routines] unsupported")
+
+    monkeypatch.setattr(D.hashlib, "new", refuse)
+    monkeypatch.setattr(D.hashlib, "pbkdf2_hmac", refuse)
+    for name, args in (("md5", ["x"]), ("pbkdf2", ["md5", "p", "s", 1, 16]), ("cryptderivekey", ["sha1", "x", 16])):
+        with pytest.raises(ParseError) as info:
+            D.derive(name, args)
+        assert "not available on this system" in str(info.value)
+    with pytest.raises(ParseError):
+        parse_recipe('rc4(key=md5("x"))')

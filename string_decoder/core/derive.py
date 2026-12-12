@@ -12,6 +12,10 @@ rules: the key is the first ``length`` bytes of the hash, except that for
 ``aes`` and ``3des`` with MD5 or SHA-1 - and whenever the hash is too short -
 the hash is expanded with the 0x36/0x5C construction (two hashes of the
 hash XORed into 64-byte buffers, concatenated).
+
+:func:`cost` gives the work of a derivation before it runs (PBKDF2
+iterations times output blocks), so a recipe parser can bound the total;
+:data:`MAX_ARGUMENTS` lets it reject surplus arguments before evaluating them.
 """
 
 from __future__ import annotations
@@ -22,11 +26,23 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .errors import ParseError
 
-__all__ = ("HASHES", "DERIVATIONS", "MAX_PBKDF2_ITERATIONS", "MAX_DERIVED_BYTES", "derive", "crypt_derive_key")
+__all__ = ("HASHES", "DERIVATIONS", "MAX_ARGUMENTS", "USAGE", "MAX_PBKDF2_ITERATIONS", "MAX_DERIVED_BYTES",
+           "MAX_DERIVATION_WORK", "derive", "cost", "crypt_derive_key")
 
 HASHES = ("md5", "sha1", "sha256", "sha384", "sha512")
 MAX_PBKDF2_ITERATIONS = 1_000_000
 MAX_DERIVED_BYTES = 1024
+#: The work of the costliest single derivation accepted (PBKDF2 with MD5, 1,000,000 iterations, 1,024 bytes =
+#: 64 blocks); the derivations of one recipe together may not need more.
+MAX_DERIVATION_WORK = 64_000_000
+#: The most arguments each derivation takes.
+MAX_ARGUMENTS = MappingProxyType({**{name: 1 for name in HASHES}, "cryptderivekey": 4, "pbkdf2": 5})
+USAGE = MappingProxyType({
+    **{name: f"{name}() takes one argument (the data)" for name in HASHES},
+    "cryptderivekey": "cryptderivekey() takes (hash, secret, length[, cipher])",
+    "pbkdf2": "pbkdf2() takes (hash, password, salt, iterations, length)",
+})
+_DIGEST_SIZES = MappingProxyType({"md5": 16, "sha1": 20, "sha256": 32, "sha384": 48, "sha512": 64})
 _CIPHERS = ("rc4", "aes", "3des")
 _SHA2 = frozenset({"sha256", "sha384", "sha512"})
 
@@ -52,7 +68,17 @@ def _length(value: Any, what: str = "length") -> int:
 
 
 def _digest(name: str, data: bytes) -> bytes:
-    return hashlib.new(name, data).digest()
+    try:
+        # not for security: keys of malware recipes (hosts in FIPS mode refuse MD5 and SHA-1 otherwise)
+        return hashlib.new(name, data, usedforsecurity=False).digest()
+    except ValueError:
+        raise ParseError(f"{name} is not available on this system") from None
+
+
+def _iterations(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_PBKDF2_ITERATIONS:
+        raise ParseError(f"pbkdf2() iterations must be in the range 1..{MAX_PBKDF2_ITERATIONS}")
+    return value
 
 
 def crypt_derive_key(hash_name: str, secret: bytes, length: int, cipher: str = "rc4") -> bytes:
@@ -76,27 +102,30 @@ def crypt_derive_key(hash_name: str, secret: bytes, length: int, cipher: str = "
 def _hash_function(name: str) -> Callable[[Sequence[Any]], bytes]:
     def run(args: Sequence[Any]) -> bytes:
         if len(args) != 1:
-            raise ParseError(f"{name}() takes one argument (the data)")
+            raise ParseError(USAGE[name])
         return _digest(name, _data(args[0], f"{name}() data"))
     return run
 
 
 def _cryptderivekey(args: Sequence[Any]) -> bytes:
     if not 3 <= len(args) <= 4:
-        raise ParseError("cryptderivekey() takes (hash, secret, length[, cipher])")
+        raise ParseError(USAGE["cryptderivekey"])
     return crypt_derive_key(args[0], _data(args[1], "cryptderivekey() secret"), args[2],
                             args[3] if len(args) == 4 else "rc4")
 
 
 def _pbkdf2(args: Sequence[Any]) -> bytes:
     if len(args) != 5:
-        raise ParseError("pbkdf2() takes (hash, password, salt, iterations, length)")
+        raise ParseError(USAGE["pbkdf2"])
     name = _hash_name(args[0])
-    iterations = args[3]
-    if isinstance(iterations, bool) or not isinstance(iterations, int) or not 1 <= iterations <= MAX_PBKDF2_ITERATIONS:
-        raise ParseError(f"pbkdf2() iterations must be in the range 1..{MAX_PBKDF2_ITERATIONS}")
-    return hashlib.pbkdf2_hmac(name, _data(args[1], "pbkdf2() password"), _data(args[2], "pbkdf2() salt"),
-                               iterations, _length(args[4]))
+    iterations = _iterations(args[3])
+    password = _data(args[1], "pbkdf2() password")
+    salt = _data(args[2], "pbkdf2() salt")
+    length = _length(args[4])
+    try:
+        return hashlib.pbkdf2_hmac(name, password, salt, iterations, length)
+    except ValueError:  # a host in FIPS mode refuses MD5 and SHA-1 here
+        raise ParseError(f"pbkdf2() with {name} is not available on this system") from None
 
 
 DERIVATIONS: Mapping[str, Callable[[Sequence[Any]], bytes]] = MappingProxyType({
@@ -111,3 +140,15 @@ def derive(name: str, args: Sequence[Any]) -> bytes:
     if not isinstance(name, str) or name not in DERIVATIONS:
         raise ParseError(f"unknown key derivation {name!r}; expected one of {', '.join(DERIVATIONS)}")
     return DERIVATIONS[name](list(args))
+
+
+def cost(name: str, args: Sequence[Any]) -> int:
+    """The work of a derivation, known before it runs: PBKDF2 iterations times output blocks, 1 for the others.
+
+    PBKDF2 arguments are validated as :func:`derive` validates them
+    (:class:`ParseError`); anything else :func:`derive` reports itself.
+    """
+    if name != "pbkdf2" or len(args) != 5:
+        return 1
+    digest = _DIGEST_SIZES[_hash_name(args[0])]
+    return _iterations(args[3]) * -(-_length(args[4]) // digest)

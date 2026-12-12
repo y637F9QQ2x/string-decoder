@@ -4,26 +4,32 @@ Every decoder ignores ASCII whitespace and trailing NUL bytes where the
 encoding allows it, and raises :class:`~.errors.ParseError` for input it
 cannot decode; invalid parameters raise :class:`~.errors.CipherError`.
 Output sizes are bounded: big-number encodings (Base58, Base62) accept at
-most :data:`MAX_BIGNUM_BYTES`, decompressors stop at :data:`MAX_OUTPUT_BYTES`.
+most :data:`MAX_BIGNUM_BYTES`, decompressors stop at :data:`MAX_OUTPUT_BYTES`
+and LZMA decoders may use at most :data:`MAX_LZMA_MEMORY` bytes of memory.
 
-References: Base58 as used by Bitcoin (also the Flickr and Ripple
-alphabets); Base85 as in RFC 1924 / Python's ``base64.b85*``; Ascii85 as in
-Adobe's PostScript reference (with or without ``<~ ~>``); Z85 as in ZeroMQ
-RFC 32; basE91 as in Joachim Henke's reference implementation; LZNT1 as in
-[MS-XCA] section 2.5.
+Each encoding follows its public description: Base58 with the alphabets
+Bitcoin, Flickr and Ripple publish; Base85 (the RFC 1924 alphabet) and Ascii85
+(with or without ``<~ ~>``) through Python's own ``base64`` module; Z85 as
+specified in ZeroMQ RFC 32 (computed with ``base64.b85*`` and the Z85
+alphabet); LZNT1 as documented in Microsoft's [MS-XCA] section 2.5.  No code
+of other implementations is used.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
-import bz2
 import zlib
 from types import MappingProxyType
 from typing import Optional, Tuple, Union
 
 from .ciphers import as_bytes
 from .errors import CipherError, ParseError
+
+try:  # some Python builds ship without _bz2
+    import bz2
+except ImportError:  # pragma: no cover - depends on the Python build
+    bz2 = None  # type: ignore[assignment]
 
 try:  # some embedded Python builds ship without _lzma
     import lzma
@@ -33,9 +39,9 @@ except ImportError:  # pragma: no cover - depends on the Python build
 __all__ = (
     "MAX_BIGNUM_BYTES",
     "MAX_OUTPUT_BYTES",
+    "MAX_LZMA_MEMORY",
     "BASE58_ALPHABETS",
     "BASE62_ALPHABETS",
-    "BASE91_ALPHABET",
     "Z85_ALPHABET",
     "base58_encode",
     "base58_decode",
@@ -47,8 +53,6 @@ __all__ = (
     "ascii85_decode",
     "z85_encode",
     "z85_decode",
-    "base91_encode",
-    "base91_decode",
     "hex_decode_lenient",
     "utf16_narrow",
     "utf16_widen",
@@ -62,6 +66,9 @@ __all__ = (
 
 MAX_BIGNUM_BYTES = 1 << 16
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+# The decoder memory an xz or .lzma header may ask for (the dictionary size is read from the
+# untrusted header).  ``xz -9`` streams need about 65 MiB, so this stays well above that.
+MAX_LZMA_MEMORY = 256 * 1024 * 1024
 
 BASE58_ALPHABETS = MappingProxyType({
     "bitcoin": "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
@@ -72,7 +79,6 @@ BASE62_ALPHABETS = MappingProxyType({
     "std": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
     "inverted": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
 })
-BASE91_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,./:;<=>?@[]^_`{|}~"'
 Z85_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
 _B85_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
 _Z85_TO_B85 = bytes.maketrans(Z85_ALPHABET.encode("ascii"), _B85_ALPHABET.encode("ascii"))
@@ -235,67 +241,6 @@ def z85_decode(data: Union[bytes, str]) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# basE91
-# ---------------------------------------------------------------------------
-
-_B91_BYTES = BASE91_ALPHABET.encode("ascii")
-_B91_VALUES = MappingProxyType({letter: index for index, letter in enumerate(_B91_BYTES)})
-
-
-def base91_encode(data: bytes) -> bytes:
-    """basE91 encoding (Joachim Henke's reference algorithm)."""
-    data = as_bytes(data)
-    out = bytearray()
-    queue = bits = 0
-    for byte in data:
-        queue |= byte << bits
-        bits += 8
-        if bits > 13:
-            value = queue & 8191
-            if value > 88:
-                queue >>= 13
-                bits -= 13
-            else:
-                value = queue & 16383
-                queue >>= 14
-                bits -= 14
-            out += bytes((_B91_BYTES[value % 91], _B91_BYTES[value // 91]))
-    if bits:
-        out.append(_B91_BYTES[queue % 91])
-        if bits > 7 or queue > 90:
-            out.append(_B91_BYTES[queue // 91])
-    return bytes(out)
-
-
-def base91_decode(data: Union[bytes, str]) -> bytes:
-    """Decode basE91 text; any character outside the alphabet raises :class:`ParseError`."""
-    text = _clean(data, "base91")
-    out = bytearray()
-    value = -1
-    queue = bits = 0
-    for position, char in enumerate(text):
-        digit = _B91_VALUES.get(char)
-        if digit is None:
-            raise ParseError(f"invalid base91 character {_show(char)} at offset {position}")
-        if value < 0:
-            value = digit
-            continue
-        value += digit * 91
-        queue |= value << bits
-        bits += 13 if (value & 8191) > 88 else 14
-        while True:
-            out.append(queue & 0xFF)
-            queue >>= 8
-            bits -= 8
-            if bits <= 7:
-                break
-        value = -1
-    if value >= 0:
-        out.append((queue | value << bits) & 0xFF)
-    return bytes(out)
-
-
-# ---------------------------------------------------------------------------
 # hex, UTF-16, escapes
 # ---------------------------------------------------------------------------
 
@@ -438,6 +383,8 @@ def _inflate(data: bytes, wbits: int) -> Tuple[Optional[bytes], str]:
         output = decompressor.decompress(data, MAX_OUTPUT_BYTES + 1)
     except zlib.error as exc:
         return None, str(exc).replace("Error -3 while decompressing data: ", "")
+    except MemoryError:  # pragma: no cover - depends on the free memory of the host
+        raise ParseError("zlib data needs more memory than is available") from None
     _limited(output, "zlib")
     if not decompressor.eof:
         return None, "truncated"
@@ -482,16 +429,19 @@ def lzma_decompress(data: bytes, format: str = "auto") -> bytes:
     """Decompress ``xz`` or legacy ``alone`` (``.lzma``) data (``auto`` detects either)."""
     data = as_bytes(data)
     format = _choice(format, "format", _LZMA_FORMATS)
-    if lzma is None:  # pragma: no cover - depends on the Python build
+    if lzma is None:
         raise CipherError("this Python has no lzma module")
     if not data:
         return b""
     kind = {"auto": lzma.FORMAT_AUTO, "xz": lzma.FORMAT_XZ, "alone": lzma.FORMAT_ALONE}[format]
-    decompressor = lzma.LZMADecompressor(kind)
+    # memlimit bounds the dictionary the (untrusted) stream header may make liblzma allocate
+    decompressor = lzma.LZMADecompressor(kind, memlimit=MAX_LZMA_MEMORY)
     try:
         output = decompressor.decompress(data, MAX_OUTPUT_BYTES + 1)
     except lzma.LZMAError as exc:
         raise ParseError(f"invalid lzma data: {exc}") from None
+    except MemoryError:  # pragma: no cover - depends on the free memory of the host
+        raise ParseError(f"lzma data needs more than {MAX_LZMA_MEMORY} bytes of decoder memory") from None
     _limited(output, "lzma")
     if not decompressor.eof:
         raise ParseError("lzma data is truncated")
@@ -501,6 +451,8 @@ def lzma_decompress(data: bytes, format: str = "auto") -> bytes:
 def bz2_decompress(data: bytes) -> bytes:
     """Decompress bzip2 data."""
     data = as_bytes(data)
+    if bz2 is None:
+        raise CipherError("this Python has no bz2 module")
     if not data:
         return b""
     decompressor = bz2.BZ2Decompressor()
@@ -508,6 +460,8 @@ def bz2_decompress(data: bytes) -> bytes:
         output = decompressor.decompress(data, MAX_OUTPUT_BYTES + 1)
     except (OSError, ValueError) as exc:
         raise ParseError(f"invalid bzip2 data: {exc}") from None
+    except MemoryError:  # pragma: no cover - depends on the free memory of the host
+        raise ParseError("bzip2 data needs more memory than is available") from None
     _limited(output, "bzip2")
     if not decompressor.eof:
         raise ParseError("bzip2 data is truncated")
@@ -515,62 +469,71 @@ def bz2_decompress(data: bytes) -> bytes:
 
 
 def lznt1_decompress(data: bytes) -> bytes:
-    """Decompress LZNT1 data ([MS-XCA] 2.5, ``RtlDecompressBuffer`` with ``COMPRESSION_FORMAT_LZNT1``).
+    """Decompress LZNT1 data (``RtlDecompressBuffer`` with ``COMPRESSION_FORMAT_LZNT1``).
 
-    Decoding stops at a zero chunk header or at the end of the data.
+    The format is the one Microsoft documents in [MS-XCA] section 2.5: a
+    sequence of chunks, each a 16-bit little-endian header (the low 12 bits
+    hold the size of the chunk data minus one, bit 15 says whether the chunk
+    is compressed) followed by its data.  Decoding stops at a zero header or
+    at the end of the data.
     """
     data = as_bytes(data)
     out = bytearray()
     position = 0
-    while position + 2 <= len(data):
-        header = int.from_bytes(data[position:position + 2], "little")
-        position += 2
+    while len(data) - position >= 2:
+        header = data[position] | (data[position + 1] << 8)
         if header == 0:
             break
-        size = (header & 0x0FFF) + 1
-        if position + size > len(data):
-            raise ParseError(f"LZNT1 chunk at offset {position - 2} needs {size} bytes, "
-                             f"only {len(data) - position} left")
-        chunk = data[position:position + size]
-        position += size
-        if not header & 0x8000:
-            out += chunk
+        first = position + 2
+        end = first + (header & 0x0FFF) + 1
+        if end > len(data):
+            raise ParseError(f"LZNT1 chunk at offset {position} needs {end - first} bytes, "
+                             f"only {len(data) - first} left")
+        if header & 0x8000:
+            _lznt1_expand(data, first, end, out)
         else:
-            _lznt1_chunk(chunk, out)
+            out += data[first:end]
         if len(out) > MAX_OUTPUT_BYTES:
             raise ParseError(f"LZNT1 output is larger than the limit of {MAX_OUTPUT_BYTES} bytes")
+        position = end
     return bytes(out)
 
 
-def _lznt1_chunk(chunk: bytes, out: bytearray) -> None:
-    start = len(out)
-    index = 0
-    while index < len(chunk):
-        flags = chunk[index]
-        index += 1
-        for bit in range(8):
-            if index >= len(chunk):
-                return
-            if not flags >> bit & 1:
-                out.append(chunk[index])
-                index += 1
-                continue
-            if index + 2 > len(chunk):
-                raise ParseError("LZNT1 back-reference is truncated")
-            token = int.from_bytes(chunk[index:index + 2], "little")
-            index += 2
-            produced = len(out) - start
-            length_mask, offset_shift = 0x0FFF, 12
-            scan = produced - 1
-            while scan >= 0x10:
-                length_mask >>= 1
-                offset_shift -= 1
-                scan >>= 1
-            length = (token & length_mask) + 3
-            offset = (token >> offset_shift) + 1
-            if offset > produced:
-                raise ParseError(f"LZNT1 back-reference {offset} points before the start of the chunk")
-            source = len(out) - offset
-            for step in range(length):
-                out.append(out[source + step])
+def _lznt1_expand(data: bytes, position: int, end: int, out: bytearray) -> None:
+    """Append the output of the compressed chunk ``data[position:end]`` to ``out``.
 
+    The chunk is a series of groups: a tag byte, then up to eight items, a
+    literal byte for each clear tag bit (least significant bit first) and a
+    16-bit little-endian copy token for each set bit.  A copy token holds the
+    distance back (minus one) in its high bits and the length (minus three) in
+    its low bits; the distance takes as many bits as the chunk output so far
+    needs, at least four.
+    """
+    chunk_start = len(out)
+    while position < end:
+        tags = data[position]
+        position += 1
+        for item in range(8):
+            if position >= end:
+                return
+            if not (tags >> item) & 1:
+                out.append(data[position])
+                position += 1
+                continue
+            if end - position < 2:
+                raise ParseError("LZNT1 back-reference is truncated")
+            token = data[position] | (data[position + 1] << 8)
+            position += 2
+            produced = len(out) - chunk_start
+            distance_bits = min(16, max(4, (produced - 1).bit_length()))
+            length_bits = 16 - distance_bits
+            distance = (token >> length_bits) + 1
+            length = (token & ((1 << length_bits) - 1)) + 3
+            if distance > produced:
+                raise ParseError(f"LZNT1 back-reference {distance} points before the start of the chunk")
+            source = len(out) - distance
+            if distance >= length:
+                out += out[source:source + length]
+            else:  # the copy overlaps its own output: the last `distance` bytes repeat
+                pattern = bytes(out[source:])
+                out += (pattern * (length // distance + 1))[:length]

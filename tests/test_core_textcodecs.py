@@ -11,6 +11,10 @@ import pytest
 
 from string_decoder.core import textcodecs as T
 from string_decoder.core.errors import CipherError, ParseError
+from string_decoder.core.pipeline import REMOVED_STEPS, step_names, step_spec
+from string_decoder.core.recipe import parse_recipe
+
+import _vectors as V
 
 FUZZ = 2000
 
@@ -23,17 +27,26 @@ def h(text: str) -> bytes:
 # known answers
 # ---------------------------------------------------------------------------
 
-def test_base58_known_answers():
-    # the Bitcoin wiki / base58 reference examples
-    assert T.base58_encode(b"Hello World!") == b"2NEpo7TZRRrLZSi2U"
-    assert T.base58_encode(h("0000287fb4cd")) == b"11233QC4"
-    assert T.base58_decode("2NEpo7TZRRrLZSi2U") == b"Hello World!"
-    assert T.base58_decode(b"11233QC4\x00\x00") == h("0000287fb4cd")
+@pytest.mark.parametrize("vector", V.GENERATED["codecs"]["base58"], ids=lambda vector: vector["data"][:12] or "empty")
+def test_base58_matches_an_independent_implementation(vector):
+    """Known answers of the ``base58`` package, Bitcoin and Ripple alphabets."""
+    data = bytes.fromhex(vector["data"])
+    for alphabet in ("bitcoin", "ripple"):
+        assert T.base58_encode(data, alphabet) == vector[alphabet].encode("ascii")
+        assert T.base58_decode(vector[alphabet], alphabet) == data
+    # the Flickr alphabet has the same digits in another order: lower-case letters before upper-case ones
+    bitcoin, flickr = T.BASE58_ALPHABETS["bitcoin"], T.BASE58_ALPHABETS["flickr"]
+    assert T.base58_encode(data, "flickr") == vector["bitcoin"].translate(str.maketrans(bitcoin, flickr)).encode()
+
+
+def test_base58_details():
     assert T.base58_encode(b"") == b"" and T.base58_decode(b"") == b""
     assert T.base58_encode(b"\x00") == b"1" and T.base58_decode("1") == b"\x00"
-    flickr = T.base58_encode(b"Hello World!", "flickr")
-    assert flickr != b"2NEpo7TZRRrLZSi2U" and T.base58_decode(flickr, "flickr") == b"Hello World!"
+    encoded = T.base58_encode(b"\x00\x00secret")
+    assert encoded.startswith(b"11") and T.base58_decode(encoded + b"\x00\x00") == b"\x00\x00secret"
     assert T.base58_decode(T.base58_encode(b"\x01\x02", "ripple"), "ripple") == b"\x01\x02"
+    bitcoin = T.BASE58_ALPHABETS["bitcoin"]
+    assert T.BASE58_ALPHABETS["flickr"] == bitcoin[:9] + bitcoin[33:] + bitcoin[9:33]
     with pytest.raises(ParseError) as info:
         T.base58_decode("0OIl")  # characters Base58 leaves out
     assert "invalid base58 character '0' at offset 0" in str(info.value)
@@ -77,34 +90,42 @@ def test_base85_family():
         T.ascii85_decode(b"<~\x7f~>")
 
 
-def test_z85_known_answer():
-    # ZeroMQ RFC 32 test vector
-    assert T.z85_encode(h("864FD26FB559F75B")) == b"HelloWorld"
-    assert T.z85_decode("HelloWorld") == h("864FD26FB559F75B")
+@pytest.mark.parametrize("vector", V.GENERATED["codecs"]["z85"], ids=lambda vector: vector["data"][:12])
+def test_z85_matches_an_independent_implementation(vector):
+    """Known answers of pyzmq's Z85 module."""
+    data = bytes.fromhex(vector["data"])
+    assert T.z85_encode(data) == vector["text"].encode("ascii")
+    assert T.z85_decode(vector["text"]) == data
+
+
+def test_z85_details():
     assert T.z85_decode(T.z85_encode(bytes(range(32)))) == bytes(range(32))
     with pytest.raises(ParseError):
         T.z85_encode(b"abc")
     with pytest.raises(ParseError):
-        T.z85_decode("Hell")
+        T.z85_decode("abcd")
     with pytest.raises(ParseError) as info:
-        T.z85_decode("Hello,orld")
+        T.z85_decode("abcd,fghij")
     assert "invalid z85 character ','" in str(info.value)
 
 
-def test_base91_known_answers():
-    # basE91 reference implementation (Joachim Henke)
-    assert T.base91_encode(b"test") == b"fPNKd"
-    assert T.base91_encode(b"Hello, world!") == b'>OwJh>}A"=r@@Y?F'
-    assert T.base91_encode(b"Hello, World!") == b">OwJh>}AQ;r@@Y?F"
-    assert T.base91_decode('>OwJh>}A"=r@@Y?F') == b"Hello, world!"
-    assert T.base91_encode(b"") == b"" and T.base91_decode(b"") == b""
-    with pytest.raises(ParseError):
-        T.base91_decode("fP NK\\d")
+def test_base91_was_removed_with_an_explanation():
+    """basE91 is defined only by its reference implementation, so String Decoder no longer offers it."""
+    assert not hasattr(T, "base91_encode") and not hasattr(T, "base91_decode")
+    assert not [name for name in step_names() if "base91" in name]
+    for name in ("base91_decode", "base91_encode"):
+        assert name in REMOVED_STEPS
+        with pytest.raises(ParseError) as info:
+            step_spec(name)
+        assert "no longer available" in str(info.value) and "Limitations" in str(info.value)
+    with pytest.raises(ParseError) as info:
+        parse_recipe("xor_single(0x55) | base91_decode")
+    assert "basE91 support was removed" in str(info.value)
 
 
 def test_text_input_validation():
     with pytest.raises(ParseError):
-        T.base58_decode("2NEpoé")
+        T.base58_decode("3Kxé")
     with pytest.raises(CipherError):
         T.base58_decode(5)  # type: ignore[arg-type]
 
@@ -238,15 +259,39 @@ def test_lzma_and_bz2():
         T.lzma_decompress(b"", "zip")
 
 
-# Generated with Windows' RtlCompressBuffer(COMPRESSION_FORMAT_LZNT1) and checked against it.
-LZNT1_VECTORS = [
-    (b"kernel32.dll\x00" * 3, h("10b0006b65726e656c3332202e646c6c0017c0")),
-    (b"The quick brown fox jumps over the lazy dog. " * 4,
-     h("33b0005468652071756963006b2062726f776e2000666f78206a756d700073206f76657220740100f06c617a7920646f08672e2084b0")),
-    (bytes(range(64)), h("47b00000010203040506070008090a0b0c0d0e0f0010111213141516170018191a1b1c1d1e1f0020212223242526"
-                         "270028292a2b2c2d2e2f0030313233343536370038393a3b3c3d3e3f")),
-    (b"a" * 5000, h("03b00261fc0f03b002618403")),
-]
+def test_lzma_dictionary_bomb_is_rejected():
+    # a 13-byte .lzma header asking for a 4 GiB dictionary, then some stream bytes
+    header = bytes([0x5D]) + (0xFFFFFFFF).to_bytes(4, "little") + b"\xff" * 8 + bytes(13)
+    assert T.MAX_LZMA_MEMORY == 256 * 1024 * 1024 and "MAX_LZMA_MEMORY" in T.__all__
+    for args in ((header, "alone"), (header,)):
+        with pytest.raises(ParseError) as info:
+            T.lzma_decompress(*args)
+        assert "invalid lzma data" in str(info.value)
+
+
+def test_lzma_memory_limit_still_accepts_the_strongest_presets():
+    # xz -9 needs about 65 MiB of decoder memory; a limit set too low would reject it
+    data = b"kernel32.dll GetProcAddress " * 40
+    for preset in (9, 9 | lzma.PRESET_EXTREME):
+        assert T.lzma_decompress(lzma.compress(data, preset=preset)) == data
+        assert T.lzma_decompress(lzma.compress(data, format=lzma.FORMAT_ALONE, preset=preset), "alone") == data
+
+
+def test_missing_compression_modules_raise_cipher_errors(monkeypatch):
+    monkeypatch.setattr(T, "bz2", None)
+    with pytest.raises(CipherError) as info:
+        T.bz2_decompress(bz2.compress(b"data"))
+    assert "no bz2 module" in str(info.value)
+    monkeypatch.setattr(T, "lzma", None)
+    with pytest.raises(CipherError) as info:
+        T.lzma_decompress(lzma.compress(b"data"))
+    assert "no lzma module" in str(info.value)
+
+
+# Generated on Windows with RtlCompressBuffer(COMPRESSION_FORMAT_LZNT1) and checked with RtlDecompressBuffer
+# (tools/make_test_vectors.py; inputs chosen for this repository).
+LZNT1_VECTORS = [(bytes.fromhex(vector["plain"]), bytes.fromhex(vector["packed"]))
+                 for vector in V.GENERATED["windows"]["lznt1"]]
 
 
 @pytest.mark.parametrize("plain,packed", LZNT1_VECTORS, ids=lambda value: repr(value[:8]))
@@ -267,7 +312,7 @@ def test_lznt1_uncompressed_chunks_and_errors(monkeypatch):
         T.lznt1_decompress(b"\x01\xb0\x01\x00")  # truncated back-reference
     monkeypatch.setattr(T, "MAX_OUTPUT_BYTES", 100)
     with pytest.raises(ParseError):
-        T.lznt1_decompress(LZNT1_VECTORS[3][1])
+        T.lznt1_decompress(next(packed for plain, packed in LZNT1_VECTORS if plain == b"a" * 5000))
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +325,6 @@ def test_round_trips():
         data = bytes(rng.randrange(256) for _ in range(rng.randint(0, 40)))
         assert T.base58_decode(T.base58_encode(data)) == data
         assert T.base62_decode(T.base62_encode(data)) == data
-        assert T.base91_decode(T.base91_encode(data)) == data
         assert T.base85_decode(T.base85_encode(data)) == data
         assert T.ascii85_decode(T.ascii85_encode(data, rng.random() < 0.5)) == data
         padded = data[:len(data) // 4 * 4]
@@ -290,7 +334,7 @@ def test_round_trips():
 
 def test_fuzz_decoders_only_raise_parse_errors():
     rng = random.Random(42)
-    decoders = [T.base58_decode, T.base62_decode, T.base85_decode, T.ascii85_decode, T.z85_decode, T.base91_decode,
+    decoders = [T.base58_decode, T.base62_decode, T.base85_decode, T.ascii85_decode, T.z85_decode,
                 T.hex_decode_lenient, T.utf16_narrow, T.unescape, T.zlib_decompress, T.lzma_decompress,
                 T.bz2_decompress, T.lznt1_decompress]
     for _ in range(FUZZ):

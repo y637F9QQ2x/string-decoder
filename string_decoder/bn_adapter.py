@@ -10,7 +10,9 @@ export) and of the decoded strings (for the inline string recognizer).
 
 from __future__ import annotations
 
+import collections
 import contextlib
+import json
 import os
 import re
 import threading
@@ -20,6 +22,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import binaryninja
 from binaryninja import HighlightStandardColor, RegisterValueType
 
+from .core import table as _table
 from .core.engine import DecodeOutcome, decode_bytes, encoded_length, make_outcome, patch_payload
 from .core.errors import DecoderError, ParseError
 from .core.extract import (
@@ -39,6 +42,8 @@ __all__ = [
     "BINDINGS_KEY",
     "INPUTS_KEY",
     "TAG_TYPE",
+    "STATE_FORMAT",
+    "STATE_VERSION",
     "MAX_READ_BYTES",
     "MAX_CALL_SITES",
     "StringSource",
@@ -75,6 +80,7 @@ __all__ = [
     "clear_annotations_report",
     "result_records",
     "load_results",
+    "results_truncated",
     "load_bindings",
     "store_binding",
     "load_inputs",
@@ -90,6 +96,9 @@ BINDINGS_KEY = "string_decoder.bindings"
 INPUTS_KEY = "string_decoder.inputs"
 TAG_TYPE = "Decoded string"
 TAG_ICON = "\U0001f513"
+#: Per-view state is stored as versioned JSON text: ``{"format": STATE_FORMAT, "version": STATE_VERSION, "data": ...}``.
+STATE_FORMAT = "string-decoder-state"
+STATE_VERSION = 1
 PROFILES_DIRECTORY = "string-decoder"
 PROFILES_FILE = "profiles.json"
 MAX_READ_BYTES = 16 * 1024 * 1024
@@ -97,7 +106,11 @@ MAX_CALL_SITES = 100_000
 MAX_RECORDED = 500_000
 MAX_STORED_RESULTS = 20_000
 MAX_STORED_OUTPUT = 64 * 1024
+#: Text and output hex kept in full in the stored results; later records keep only a preview.
+MAX_STORED_BYTES = 64 * 1024 * 1024
+STORED_TRUNCATED_WARNING = "stored output truncated (results size limit)"
 MAX_DECODED_TEXT = 4096
+MAX_CACHED_VIEWS = 8
 MAX_REANALYZE = 2000
 MAX_TABLE_BLOB = 1 << 20
 MAX_WRAPPER_DEPTH = 2
@@ -105,6 +118,9 @@ MAX_THUNK_DEPTH = 4
 MAX_STACK_BYTES = 4096
 MAX_KEY_READ = 1 << 16
 PROGRESS_EVERY = 16
+_EXPAND_POLL_EVERY = 1024
+# how a wrapper expansion ended
+_EXPANDED, _TRUNCATED, _CANCELLED = 0, 1, 2
 _CONSTANT_TYPES = frozenset({
     RegisterValueType.ConstantValue, RegisterValueType.ConstantPointerValue, RegisterValueType.ConstantDataValue,
     RegisterValueType.ConstantDataZeroExtendValue, RegisterValueType.ConstantDataSignExtendValue,
@@ -114,6 +130,8 @@ _CALL_OPERATIONS = frozenset({"MLIL_CALL", "MLIL_CALL_SSA", "MLIL_TAILCALL", "ML
                               "MLIL_TAILCALL_UNTYPED"})
 _CONST_OPERATIONS = frozenset({"MLIL_CONST", "MLIL_CONST_PTR"})
 _SYMBOL_CHARS = re.compile(r"[^A-Za-z0-9]+")
+# characters of decoded text that one regex call converts into symbol words (never the whole text at once)
+_SYMBOL_WINDOW = 4096
 
 Progress = Callable[[int, int], None]
 ShouldCancel = Callable[[], bool]
@@ -327,37 +345,67 @@ class TableSpec:
     blob: Optional[int] = None
 
 
+def _stopped(number: int, total: int, progress: Optional[Progress], should_cancel: Optional[ShouldCancel]) -> bool:
+    """Poll ``should_cancel`` (True means stop) and report progress every :data:`PROGRESS_EVERY` entries."""
+    if should_cancel is not None and should_cancel():
+        return True
+    if progress is not None and number % PROGRESS_EVERY == 0:
+        progress(number, total)
+    return False
+
+
 def _entry_strings(bv: Any, spec: TableSpec, buffer: bytes, origin: int, source: StringSource, pipeline: Any,
-                   threshold: float, terminator: str) -> List[Decoded]:
-    """Decode every entry of a table whose bytes are ``buffer`` (read from ``origin``)."""
+                   threshold: float, terminator: str, *, progress: Optional[Progress] = None,
+                   should_cancel: Optional[ShouldCancel] = None) -> List[Decoded]:
+    """Decode every entry of a table whose bytes are ``buffer`` (read from ``origin``).
+
+    ``should_cancel`` is polled before every entry; when it returns True the
+    entries decoded so far are returned.
+    """
     results: List[Decoded] = []
     if spec.kind in DECODED_SPLIT_KINDS:
-        for offset, item in _decoded_entries(buffer, spec.kind, pipeline, threshold, origin, keep_empty=False):
-            results.append(Decoded(item, origin + offset))
-        return results
+        entries = _decoded_entries(buffer, spec.kind, pipeline, threshold, origin, keep_empty=False,
+                                   progress=progress, should_cancel=should_cancel)
+        return [Decoded(item, origin + offset) for offset, item in entries]
     if spec.kind in SPLIT_KINDS:
         cut = "wnul" if spec.kind == "wnul" and terminator == "auto" else terminator
-        for offset, data in split_blob(buffer, spec.kind, spec.stride):
+        pieces = split_blob(buffer, spec.kind, spec.stride)
+        for number, (offset, data) in enumerate(pieces):
+            if _stopped(number, len(pieces), progress, should_cancel):
+                return results
             outcome = decode_bytes(pipeline, data, threshold=threshold, terminator=cut, address=origin + offset)
             results.append(Decoded(outcome, origin + offset))
         return results
     pointer_size = _pointer_size(bv)
     size = entry_size(spec.kind, pointer_size, spec.length_size)
-    for offset in range(0, len(buffer) - size + 1, size):
+    count = len(buffer) // size
+    if count > _table.MAX_ENTRIES:
+        raise ParseError(f"a table may have at most {_table.MAX_ENTRIES} entries, got {count}")
+    for number in range(count):
+        if _stopped(number, count, progress, should_cancel):
+            return results
+        offset = number * size
         results.append(_record_string(bv, spec, buffer[offset:offset + size], source, pipeline, threshold, terminator))
     return results
 
 
 def _decoded_entries(buffer: bytes, kind: str, pipeline: Any, threshold: float, origin: int,
-                     keep_empty: bool) -> List[Tuple[int, DecodeOutcome]]:
-    """Decode a whole blob with a byte-wise pipeline, then split the decoded text at its (decoded) NULs."""
+                     keep_empty: bool, *, progress: Optional[Progress] = None,
+                     should_cancel: Optional[ShouldCancel] = None) -> List[Tuple[int, DecodeOutcome]]:
+    """Decode a whole blob with a byte-wise pipeline, then split the decoded text at its (decoded) NULs.
+
+    With ``should_cancel`` the entries are cut short when it returns True.
+    """
     if pipeline.alignment != 1:
         raise ParseError("splitting at encrypted separators needs a byte-wise recipe (one where decoded byte i "
                          "comes from encoded byte i)")
     full = pipeline.apply(buffer)
     width = 2 if kind == "wnul_decoded" else 1
     entries = []
-    for offset, plain in split_terminated(full, width, keep_empty=keep_empty):
+    pieces = split_terminated(full, width, keep_empty=keep_empty)
+    for number, (offset, plain) in enumerate(pieces):
+        if _stopped(number, len(pieces), progress, should_cancel):
+            break
         end = offset + len(plain)
         found = width if full[end:end + width] == b"\x00" * width else 0
         entries.append((offset, make_outcome(buffer[offset:end + found], plain, threshold=threshold,
@@ -381,15 +429,23 @@ def _record_string(bv: Any, spec: TableSpec, entry: bytes, source: StringSource,
 
 def decode_selection_table(bv: Any, start: int, length: int, pipeline: TransformPipeline, spec_kind: str, *,
                            stride: int = 0, length_size: int = 4, source: StringSource = StringSource(),
-                           threshold: float = DEFAULT_THRESHOLD, terminator: str = "auto") -> List[Decoded]:
-    """Decode every string in a selected table: a NUL/UTF-16-separated blob, records or a pointer array."""
+                           threshold: float = DEFAULT_THRESHOLD, terminator: str = "auto",
+                           progress: Optional[Progress] = None,
+                           should_cancel: Optional[ShouldCancel] = None) -> List[Decoded]:
+    """Decode every string in a selected table: a NUL/UTF-16-separated blob, records or a pointer array.
+
+    At most :data:`MAX_TABLE_BLOB` bytes are read.  ``should_cancel`` is polled
+    before every entry; when it returns True the entries decoded so far are
+    returned.
+    """
     data = read_bytes(bv, start, min(length, MAX_TABLE_BLOB))
     if len(data) < min(length, MAX_TABLE_BLOB):
         return [Decoded(_failed(start, f"only {len(data)} of {length} bytes at 0x{start:x} are readable"), start)]
     try:
         bound = _bind(bv, pipeline)
         spec = TableSpec(start, spec_kind, stride, length_size)
-        return _entry_strings(bv, spec, data, start, source, bound, threshold, terminator)
+        return _entry_strings(bv, spec, data, start, source, bound, threshold, terminator, progress=progress,
+                              should_cancel=should_cancel)
     except DecoderError as exc:
         return [Decoded(_failed(start, str(exc)), start)]
 
@@ -576,24 +632,73 @@ def argument_value(site: CallSite, index: int, mask: int = (1 << 64) - 1) -> Opt
     return found.value if found.kind == "const" else None
 
 
-def _expand_wrappers(bv: Any, sites: List[CallSite], pointer_index: int, mask: int, depth: int = 0) -> List[CallSite]:
-    """Replace calls inside wrapper functions (that pass their own parameter on) by the calls of the wrappers."""
+class _Poll:
+    """A ``should_cancel`` callback that remembers whether it returned True."""
+
+    def __init__(self, should_cancel: ShouldCancel) -> None:
+        self._should_cancel = should_cancel
+        self.cancelled = False
+
+    def __call__(self) -> bool:
+        if not self.cancelled and self._should_cancel():
+            self.cancelled = True
+        return self.cancelled
+
+
+def _expand_wrappers(bv: Any, sites: List[CallSite], pointer_index: int, mask: int, depth: int = 0, *,
+                     memo: Optional[Dict[int, List[CallSite]]] = None,
+                     should_cancel: Optional[ShouldCancel] = None) -> List[CallSite]:
+    """Replace calls inside wrapper functions (that pass their own parameter on) by the calls of the wrappers.
+
+    The calls of each wrapper are looked up once (``memo``, keyed by the
+    wrapper's start).  At most :data:`MAX_CALL_SITES` calls are returned (a
+    warning is logged when there are more); when ``should_cancel`` returns
+    True the calls expanded so far are returned.
+    """
+    expanded, status = _expand(bv, sites, pointer_index, mask, depth, MAX_CALL_SITES,
+                               {} if memo is None else memo, should_cancel)
+    if status == _TRUNCATED:
+        log("warn", f"more than {MAX_CALL_SITES} call sites through wrappers; only the first are decoded")
+    expanded.sort(key=lambda item: item.address)
+    return expanded
+
+
+def _expand(bv: Any, sites: Sequence[CallSite], pointer_index: int, mask: int, depth: int, limit: int,
+            memo: Dict[int, List[CallSite]], should_cancel: Optional[ShouldCancel]) -> Tuple[List[CallSite], int]:
+    """``(at most limit expanded calls, _EXPANDED / _TRUNCATED / _CANCELLED)`` (unsorted).
+
+    ``should_cancel`` is polled before the calls of a wrapper are expanded
+    (the work that multiplies) and every :data:`_EXPAND_POLL_EVERY` calls.
+    """
     expanded: List[CallSite] = []
-    for site in sites:
+    for index, site in enumerate(sites):
+        if len(expanded) >= limit:
+            return expanded, _TRUNCATED
         info = argument_info(site, pointer_index, mask)
-        if info.kind != "param" or depth >= MAX_WRAPPER_DEPTH:
+        wrapper = info.kind == "param" and depth < MAX_WRAPPER_DEPTH
+        if (should_cancel is not None and (wrapper or (index and index % _EXPAND_POLL_EVERY == 0))
+                and should_cancel()):
+            return expanded, _CANCELLED
+        if not wrapper:
             expanded.append(site)
             continue
-        outer = call_sites(bv, site.function)
+        key = getattr(site.function, "start", id(site.function))
+        if key not in memo:
+            memo[key] = call_sites(bv, site.function)
+        outer = memo[key]
         if not outer:
             expanded.append(site)
             continue
+        room = limit - len(expanded)
+        # one call more than fits: every call expands to at least one, so the recursion notices the excess
         wrapped = [CallSite(item.function, item.address, site,
                             "; ".join(part for part in (item.via, f"wrapper {_name(site.function)}") if part))
-                   for item in outer]
-        expanded.extend(_expand_wrappers(bv, wrapped, pointer_index, mask, depth + 1))
-    expanded.sort(key=lambda item: item.address)
-    return expanded
+                   for item in outer[:room + 1]]
+        inner, status = _expand(bv, wrapped, pointer_index, mask, depth + 1, room, memo, should_cancel)
+        expanded.extend(inner)
+        if status != _EXPANDED:
+            return expanded, status
+    return expanded, _EXPANDED
 
 
 def called_function(bv: Any, address: int) -> Any:
@@ -636,7 +741,9 @@ def _instructions_before(function: Any, call: Any) -> Iterator[Any]:
     own = getattr(block, "start", None)
     # dominators may include the block itself (as a new wrapper object): compare by start index
     blocks = [item for item in (getattr(block, "dominators", None) or []) if getattr(item, "start", None) != own]
-    blocks.sort(key=lambda item: getattr(item, "start", 0))
+    # along a dominator chain every block has more dominators than the one before it; the MLIL start index
+    # need not follow that order
+    blocks.sort(key=lambda item: (len(getattr(item, "dominators", None) or []), getattr(item, "start", 0)))
     for item in blocks:
         yield from item
     for instruction in block:
@@ -657,7 +764,9 @@ def stack_bytes(site: CallSite, offset: int, limit: int = MAX_STACK_BYTES, endia
 
     Stores to stack variables (whole or a field) and to stack addresses that
     run before the call are replayed in order; the result is the contiguous
-    run of known bytes from ``offset`` (at most ``limit``).
+    run of known bytes from ``offset`` (at most ``limit``).  A later store of
+    a non-constant value (or of an unsupported size) makes the bytes it
+    overwrites unknown again.
     """
     call = _mlil_call(site)
     if call is None:
@@ -667,7 +776,7 @@ def stack_bytes(site: CallSite, offset: int, limit: int = MAX_STACK_BYTES, endia
         for instruction in _instructions_before(site.function, call):
             operation = _enum_name(getattr(instruction, "operation", ""))
             size = getattr(instruction, "size", 0)
-            if not isinstance(size, int) or not 1 <= size <= 16:
+            if isinstance(size, bool) or not isinstance(size, int):
                 continue
             if operation in ("MLIL_SET_VAR", "MLIL_SET_VAR_FIELD"):
                 target = getattr(instruction, "dest", None)
@@ -681,8 +790,11 @@ def stack_bytes(site: CallSite, offset: int, limit: int = MAX_STACK_BYTES, endia
                 position = where.value
             else:
                 continue
-            value = _constant_of(getattr(instruction, "src", None))
+            value = _constant_of(getattr(instruction, "src", None)) if 1 <= size <= 16 else None
             if value is None:
+                # the bytes are overwritten with something that is not a known constant
+                for index in range(min(size, MAX_STACK_BYTES)):
+                    known.pop(position + index, None)
                 continue
             for index, byte in enumerate((value & ((1 << (8 * size)) - 1)).to_bytes(size, endian)):  # type: ignore[arg-type]
                 known[position + index] = byte
@@ -825,7 +937,10 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
     mask = _address_mask(bv)
     sites = call_sites(bv, func, options.follow_thunks)
     if options.follow_wrappers:
-        sites = _expand_wrappers(bv, sites, options.pointer_index, mask)
+        poll = _Poll(should_cancel) if should_cancel is not None else None
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=poll)
+        if poll is not None and poll.cancelled:
+            return [], True
     results: List[Decoded] = []
     cache: Dict[Tuple[Any, ...], TransformPipeline] = {}
     for number, site in enumerate(sites):
@@ -926,15 +1041,22 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
     return results, False
 
 
-def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSource) -> Tuple[List[bytes], int]:
-    """The encoded strings passed to every call of ``func`` (for joint brute force) and the number of calls."""
+def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSource, *,
+                      should_cancel: Optional[ShouldCancel] = None) -> Tuple[List[bytes], int]:
+    """The encoded strings passed to every call of ``func`` (for joint brute force) and the number of calls.
+
+    ``should_cancel`` is polled before every call; when it returns True the
+    strings read so far are returned.
+    """
     mask = _address_mask(bv)
     sites = call_sites(bv, func, options.follow_thunks)
     if options.follow_wrappers:
-        sites = _expand_wrappers(bv, sites, options.pointer_index, mask)
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=should_cancel)
     strings: List[bytes] = []
     seen: Set[bytes] = set()
     for site in sites:
+        if should_cancel is not None and should_cancel():
+            break
         address, stack, site_source, error = _resolve_string(bv, site, options, source, mask)
         if error is not None:
             continue
@@ -1039,9 +1161,43 @@ def _query(bv: Any, key: str) -> Any:
         return None
 
 
+def _store_state(bv: Any, key: str, payload: Any) -> None:
+    """Store ``payload`` under ``key`` as versioned JSON text.
+
+    Binary Ninja metadata holds no ``None`` and keeps integers as unsigned
+    64-bit values, so state is stored as one JSON string instead of nested
+    metadata.  Raises what ``json.dumps`` or ``store_metadata`` raise.
+    """
+    document = {"format": STATE_FORMAT, "version": STATE_VERSION, "data": payload}
+    bv.store_metadata(key, json.dumps(document, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+
+
+def _load_state(bv: Any, key: str) -> Any:
+    """The payload stored under ``key`` (None when it is missing, damaged or from an unknown version).
+
+    A dict is the unversioned state of earlier releases (version 0) and
+    is returned as it is; the callers validate every field either way.
+    """
+    stored = _query(bv, key)
+    if isinstance(stored, dict):
+        return stored
+    if not isinstance(stored, str):
+        return None
+    try:
+        document = json.loads(stored)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict) or document.get("format") != STATE_FORMAT:
+        return None
+    version = document.get("version")
+    if isinstance(version, bool) or version != STATE_VERSION:
+        return None
+    return document.get("data")
+
+
 def load_record(bv: Any) -> _Record:
     """What String Decoder annotated in ``bv`` (an empty record when nothing or garbage is stored)."""
-    stored = _query(bv, METADATA_KEY)
+    stored = _load_state(bv, METADATA_KEY)
     if not isinstance(stored, dict):
         return _Record()
     return _Record(set(_ints(stored.get("data"))), set(_pairs(stored.get("code"))),
@@ -1096,8 +1252,26 @@ def _ensure_tag_type(bv: Any) -> None:
         log("warn", f"could not create the {TAG_TYPE!r} tag type: {exc}")
 
 
+def _symbol_words(text: str, limit: int = 40) -> str:
+    """``_SYMBOL_CHARS.sub("_", text).strip("_")[:limit].rstrip("_")``, scanned in windows.
+
+    One regex call never covers the whole decoded text (up to 16 MiB), which
+    would hold the GIL for seconds.  The pattern replaces each run of other
+    characters (``_`` included) with one ``_``, so its output never holds
+    ``__``: the only doubled ``_`` comes from a run crossing a window boundary
+    and is collapsed.  Only the first ``limit`` characters after the leading
+    ``_`` survive, so the scan stops as soon as there are more.
+    """
+    words = ""
+    for start in range(0, len(text), _SYMBOL_WINDOW):
+        words = (words + _SYMBOL_CHARS.sub("_", text[start:start + _SYMBOL_WINDOW])).replace("__", "_")
+        if len(words.lstrip("_")) > limit:
+            break
+    return words.strip("_")[:limit].rstrip("_")
+
+
 def _symbol_name(bv: Any, text: str, address: int) -> str:
-    words = _SYMBOL_CHARS.sub("_", text).strip("_")[:40].rstrip("_")
+    words = _symbol_words(text)
     name = f"str_{words}" if words else f"str_{address:x}"
     try:
         taken = bool(bv.get_symbols_by_name(name))
@@ -1235,7 +1409,7 @@ def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = A
             )
         else:
             try:
-                bv.store_metadata(METADATA_KEY, record.to_metadata())
+                _store_state(bv, METADATA_KEY, record.to_metadata())
             except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
                 applied.failures.append(f"could not store the annotation record: {exc}")
         if options.inline_strings and decoded:
@@ -1270,11 +1444,29 @@ def _reanalyze(bv: Any, functions: Dict[int, Any], decoded: Mapping[int, Any]) -
 # ---------------------------------------------------------------------------
 
 def result_records(results: Sequence[Decoded], statuses: Sequence[str] = ()) -> List[Dict[str, Any]]:
-    """JSON-ready records of results (the fields of :data:`~.core.report.EXPORT_FIELDS`)."""
+    """JSON-ready records of results (the fields of :data:`~.core.report.EXPORT_FIELDS`).
+
+    Text and output hex are kept in full until together they would exceed
+    :data:`MAX_STORED_BYTES`; the remaining records keep a text preview, no
+    output hex and the warning :data:`STORED_TRUNCATED_WARNING`.
+    """
     records = []
+    stored = 0
+    truncating = False
     for index, item in enumerate(results):
         outcome = item.outcome
-        output = outcome.output[:MAX_STORED_OUTPUT]
+        text = outcome.text[:MAX_STORED_OUTPUT] if outcome.ok else None
+        output_hex = outcome.output[:MAX_STORED_OUTPUT].hex()
+        warnings = list(outcome.warnings)
+        size = len(text or "") + len(output_hex)
+        if not truncating and stored + size > MAX_STORED_BYTES:
+            truncating = True
+        if truncating:
+            text = None if text is None else text[:MAX_PREVIEW]
+            output_hex = ""
+            warnings.append(STORED_TRUNCATED_WARNING)
+        else:
+            stored += size
         records.append({
             "address": None if outcome.address is None else f"0x{outcome.address:x}",
             "data_address": None if item.data_address is None else f"0x{item.data_address:x}",
@@ -1284,10 +1476,10 @@ def result_records(results: Sequence[Decoded], statuses: Sequence[str] = ()) -> 
             "score": outcome.score,
             "plausible": outcome.plausible,
             "encoding": outcome.encoding if outcome.ok else None,
-            "text": outcome.text[:MAX_STORED_OUTPUT] if outcome.ok else None,
-            "output_hex": output.hex(),
+            "text": text,
+            "output_hex": output_hex,
             "error": outcome.error,
-            "warnings": list(outcome.warnings),
+            "warnings": warnings,
             "status": statuses[index] if index < len(statuses) else "",
         })
     return records
@@ -1295,23 +1487,37 @@ def result_records(results: Sequence[Decoded], statuses: Sequence[str] = ()) -> 
 
 def _store_results(bv: Any, results: Sequence[Decoded], statuses: Sequence[str]) -> None:
     records = result_records(results[:MAX_STORED_RESULTS], statuses)
+    truncated = sum(1 for record in records if STORED_TRUNCATED_WARNING in record["warnings"])
     try:
-        bv.store_metadata(RESULTS_KEY, {"records": records, "total": len(results)})
+        _store_state(bv, RESULTS_KEY, {"records": records, "total": len(results), "truncated": truncated})
     except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
         log("warn", f"could not store the results: {exc}")
 
 
 def load_results(bv: Any) -> List[Dict[str, Any]]:
     """The records of the last decode run in ``bv`` (empty when none are stored)."""
-    stored = _query(bv, RESULTS_KEY)
+    stored = _load_state(bv, RESULTS_KEY)
     records = stored.get("records") if isinstance(stored, dict) else None
     if not isinstance(records, list):
         return []
     return [record for record in records[:MAX_STORED_RESULTS] if isinstance(record, dict)]
 
 
+def results_truncated(bv: Any) -> int:
+    """How many of the stored results were kept without their full output (the results size limit)."""
+    stored = _load_state(bv, RESULTS_KEY)
+    count = stored.get("truncated") if isinstance(stored, dict) else None
+    if isinstance(count, bool) or not isinstance(count, int):
+        return 0
+    return max(0, min(count, MAX_STORED_RESULTS))
+
+
+# _STATE_LOCK serialises the load-update-store of per-view metadata (concurrent tasks on one view would
+# otherwise lose each other's entries); _DECODED_LOCK guards the cache of decoded strings, which holds the
+# most recently used views only (a view that drops out is read from its metadata again).
+_STATE_LOCK = threading.RLock()
 _DECODED_LOCK = threading.Lock()
-_DECODED_CACHE: Dict[Any, Dict[int, Tuple[str, int]]] = {}
+_DECODED_CACHE: "collections.OrderedDict[Any, Dict[int, Tuple[str, int]]]" = collections.OrderedDict()
 
 
 def _view_key(bv: Any) -> Any:
@@ -1319,7 +1525,20 @@ def _view_key(bv: Any) -> Any:
     return (getattr(file, "session_id", id(bv)), getattr(bv, "view_type", ""), getattr(bv, "start", 0))
 
 
+def _cache_decoded(key: Any, decoded: Dict[int, Tuple[str, int]],
+                   replace_entry: bool = True) -> Dict[int, Tuple[str, int]]:
+    """Put ``decoded`` in the cache (or, without ``replace_entry``, keep an entry already there); returns the entry."""
+    with _DECODED_LOCK:
+        if replace_entry or key not in _DECODED_CACHE:
+            _DECODED_CACHE[key] = decoded
+        _DECODED_CACHE.move_to_end(key)
+        while len(_DECODED_CACHE) > MAX_CACHED_VIEWS:
+            _DECODED_CACHE.popitem(last=False)
+        return _DECODED_CACHE[key]
+
+
 def _parse_decoded(stored: Any) -> Dict[int, Tuple[str, int]]:
+    """Address -> (escaped text, encoded length), validated: the metadata may come from a crafted database."""
     decoded: Dict[int, Tuple[str, int]] = {}
     if not isinstance(stored, dict):
         return decoded
@@ -1328,33 +1547,39 @@ def _parse_decoded(stored: Any) -> Dict[int, Tuple[str, int]]:
             address = int(key, 16)
         except (TypeError, ValueError):
             continue
-        if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], int):
-            decoded[address] = (value[0][:MAX_DECODED_TEXT], max(1, value[1]))
+        if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                and isinstance(value[1], int) and not isinstance(value[1], bool)):
+            continue
+        text = value[0]
+        # stored text is already escaped (printable); anything else is escaped before it reaches decompiled code
+        text = text[:MAX_DECODED_TEXT] if text.isprintable() else escape_text(text, MAX_DECODED_TEXT)
+        decoded[address] = (text, max(1, min(value[1], MAX_STRING_BYTES)))
     return decoded
 
 
 def _store_decoded(bv: Any, entries: Mapping[int, Tuple[str, int]]) -> None:
-    current = dict(_parse_decoded(_query(bv, DECODED_KEY)))
-    current.update(entries)
-    if len(current) > MAX_RECORDED:
-        log("warn", f"more than {MAX_RECORDED} decoded strings: no more are shown in decompiled code")
-        return
-    try:
-        bv.store_metadata(DECODED_KEY, {f"{address:x}": [text, length] for address, (text, length) in current.items()})
-    except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
-        log("warn", f"could not store the decoded strings: {exc}")
-        return
-    with _DECODED_LOCK:
-        _DECODED_CACHE[_view_key(bv)] = current
+    with _STATE_LOCK:
+        current = dict(_parse_decoded(_load_state(bv, DECODED_KEY)))
+        current.update(entries)
+        if len(current) > MAX_RECORDED:
+            log("warn", f"more than {MAX_RECORDED} decoded strings: no more are shown in decompiled code")
+            return
+        try:
+            _store_state(bv, DECODED_KEY,
+                         {f"{address:x}": [text, length] for address, (text, length) in current.items()})
+        except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+            log("warn", f"could not store the decoded strings: {exc}")
+            return
+        _cache_decoded(_view_key(bv), current)
 
 
 def _forget_decoded(bv: Any) -> None:
-    try:
-        bv.remove_metadata(DECODED_KEY)
-    except Exception:
-        pass
-    with _DECODED_LOCK:
-        _DECODED_CACHE[_view_key(bv)] = {}
+    with _STATE_LOCK:
+        try:
+            bv.remove_metadata(DECODED_KEY)
+        except Exception:
+            pass
+        _cache_decoded(_view_key(bv), {})
 
 
 def decoded_strings(bv: Any) -> Dict[int, Tuple[str, int]]:
@@ -1362,12 +1587,10 @@ def decoded_strings(bv: Any) -> Dict[int, Tuple[str, int]]:
     key = _view_key(bv)
     with _DECODED_LOCK:
         cached = _DECODED_CACHE.get(key)
-    if cached is not None:
-        return cached
-    loaded = _parse_decoded(_query(bv, DECODED_KEY))
-    with _DECODED_LOCK:
-        _DECODED_CACHE.setdefault(key, loaded)
-        return _DECODED_CACHE[key]
+        if cached is not None:
+            _DECODED_CACHE.move_to_end(key)
+            return cached
+    return _cache_decoded(key, _parse_decoded(_load_state(bv, DECODED_KEY)), replace_entry=False)
 
 
 def decoded_string_at(bv: Any, address: int) -> Optional[Tuple[str, int]]:
@@ -1382,7 +1605,7 @@ def _valid_binding(value: Any) -> bool:
 
 def load_bindings(bv: Any) -> Dict[int, Dict[str, Any]]:
     """Decryptor start -> stored call-site decoding settings (see :func:`store_binding`)."""
-    stored = _query(bv, BINDINGS_KEY)
+    stored = _load_state(bv, BINDINGS_KEY)
     bindings: Dict[int, Dict[str, Any]] = {}
     if not isinstance(stored, dict):
         return bindings
@@ -1400,27 +1623,29 @@ def store_binding(bv: Any, start: int, binding: Mapping[str, Any]) -> None:
     """Remember how the decryptor at ``start`` was decoded, for "Re-run bound decoders"."""
     if not _valid_binding(binding):
         raise ParseError("a binding needs a pipeline config list and an options dict")
-    bindings = {f"{key:x}": value for key, value in load_bindings(bv).items()}
-    bindings[f"{start:x}"] = dict(binding)
-    try:
-        bv.store_metadata(BINDINGS_KEY, bindings)
-    except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
-        log("warn", f"could not store the decoder binding: {exc}")
+    with _STATE_LOCK:
+        bindings = {f"{key:x}": value for key, value in load_bindings(bv).items()}
+        bindings[f"{start:x}"] = dict(binding)
+        try:
+            _store_state(bv, BINDINGS_KEY, bindings)
+        except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+            log("warn", f"could not store the decoder binding: {exc}")
 
 
 def load_inputs(bv: Any) -> Dict[str, Any]:
     """The dialog inputs last used in ``bv`` (recipe, layout, terminator, ...)."""
-    stored = _query(bv, INPUTS_KEY)
+    stored = _load_state(bv, INPUTS_KEY)
     return dict(stored) if isinstance(stored, dict) else {}
 
 
 def store_inputs(bv: Any, inputs: Mapping[str, Any]) -> None:
-    merged = load_inputs(bv)
-    merged.update({key: value for key, value in inputs.items() if isinstance(value, (str, int, bool))})
-    try:
-        bv.store_metadata(INPUTS_KEY, merged)
-    except Exception:  # pragma: no cover - defensive: metadata backend failure
-        pass
+    with _STATE_LOCK:
+        merged = load_inputs(bv)
+        merged.update({key: value for key, value in inputs.items() if isinstance(value, (str, int, bool))})
+        try:
+            _store_state(bv, INPUTS_KEY, merged)
+        except Exception:  # pragma: no cover - defensive: metadata backend failure
+            pass
 
 
 # ---------------------------------------------------------------------------

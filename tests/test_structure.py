@@ -23,9 +23,12 @@ FORBIDDEN_MODULES = {
     "ctypes", "pickle", "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "execvp", "spawnl", "spawnv", "startfile", "fork"}
+FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "execle", "execlp", "execvp", "spawnl", "spawnv",
+                      "spawnve", "spawnvp", "startfile", "fork", "remove", "unlink", "rmdir"}
 CORE_MODULES = ("ciphers", "pipeline", "scoring", "dsl", "profiles", "recipe", "extract", "bytereader", "bruteforce",
-                "engine", "report", "errors", "textmodel")
+                "engine", "report", "errors", "textmodel", "derive", "refs", "table", "textcodecs")
+CORE_FILE_IO_OS_CALLS = {"makedirs", "replace", "fdopen", "rename", "open", "mkdir", "listdir", "scandir", "walk"}
+CORE_FILE_IO_METHODS = {"write_text", "read_text", "write_bytes", "read_bytes", "mkdir"}
 
 
 def _python_files(base):
@@ -93,6 +96,21 @@ def test_core_imports_only_the_standard_library(path):
         top = module.split(".")[0]
         assert top != "binaryninja", path
         assert top == "__future__" or top in sys.stdlib_module_names, (path, module)
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)
+def test_core_does_no_file_io(path):
+    tree = _parse(path)
+    for _, module, level in _imports(tree):
+        if not level:
+            assert module.split(".")[0] not in ("tempfile", "shutil", "pathlib"), (path, module)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id != "open", f"{path}:{node.lineno} opens a file"
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in CORE_FILE_IO_METHODS, f"{path}:{node.lineno} uses {node.attr}"
+            if isinstance(node.value, ast.Name) and node.value.id == "os":
+                assert node.attr not in CORE_FILE_IO_OS_CALLS, f"{path}:{node.lineno} uses os.{node.attr}"
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=os.path.basename)

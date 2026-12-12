@@ -78,7 +78,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from string_decoder import __version__
 
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -113,8 +113,99 @@ def test_repository_files():
     for name in ("plugin.json", "LICENSE", "README.md", "__init__.py", "pyproject.toml", ".gitignore"):
         assert os.path.isfile(os.path.join(ROOT, name)), name
     entries = set(_read(".gitignore").split())
-    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= entries
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage",
+            "htmlcov/"} <= entries
     pyproject = _read("pyproject.toml")
+    assert pyproject.splitlines()[0] == (
+        "# String Decoder is a Binary Ninja plugin, not an installable Python distribution.")
     assert "[tool.pytest.ini_options]" in pyproject
     assert 'testpaths = ["tests"]' in pyproject
     assert 'addopts = "--import-mode=importlib -q"' in pyproject
+    assert "[tool.coverage.run]" in pyproject and 'source = ["string_decoder"]' in pyproject
+    assert "branch = true" in pyproject
+    assert "[tool.coverage.report]" in pyproject and 'include = ["string_decoder/core/*"]' in pyproject
+    assert "fail_under = 90" in pyproject and "show_missing = true" in pyproject
+
+
+def test_long_description_is_markdown_with_features_and_usage(manifest):
+    long = manifest["longdescription"]
+    assert "\n## Features\n" in long and "\n## Usage\n" in long
+    assert "Decode all calls to the called function" in long
+    assert "base91" not in long.lower() and "/91" not in long
+
+
+def test_readme_sections():
+    readme = _read("README.md")
+    headings = re.findall(r"^## (.+)$", readme, re.M)
+    for heading in ("Installation", "Quick start", "Commands", "Settings", "Recipes", "Limitations", "Prior art",
+                    "Development", "License"):
+        assert heading in headings, heading
+    assert headings[-3:] == ["Development", "Prior art", "License"]
+    development = readme.split("\n## Development\n", 1)[1].split("\n## ", 1)[0]
+    assert "coverage run -m pytest" in development and "coverage report" in development
+    assert "`BN_INSTALL_DIR`" in development
+    limitations = " ".join(readme.split("\n## Limitations\n", 1)[1].split("\n## ", 1)[0].split())
+    assert "basE91 is not supported" in limitations
+
+
+def test_readme_credits_prior_art():
+    readme = _read("README.md")
+    assert "## Prior art" in readme
+    section = readme.split("## Prior art", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.split())
+    for name in ("CyberChef", "GCHQ", "FLOSS", "Mandiant", "Apache-2.0", "xortool", "hellman", "(MIT)",
+                 "StringRecognizer", "Vector 35", "FIPS-197", "RFC 8439", "Bernstein", "Wheeler", "Needham",
+                 "ZeroMQ RFC 32", "MS-XCA", "CryptDeriveKey"):
+        assert name in flat, name
+    assert "No code from these projects is used; this implementation follows the public" in flat
+    assert "not affiliated with or endorsed by" in flat
+    assert "Many thanks" in flat
+    # credit, not comparison: no claim of being first, best or better than the projects credited
+    words = set(re.findall(r"[a-z]+", section.lower()))
+    assert not words & {"first", "only", "best", "better", "faster", "superior", "unlike", "outperforms"}
+
+
+def test_readme_license_section_and_third_party_notices():
+    readme = _read("README.md")
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    assert "Kazuma Matsumoto" not in readme  # no byline; the copyright holder is in LICENSE
+    license_section = " ".join(readme.split("\n## License\n", 1)[1].split())
+    assert "sample_plugin" in license_section and "(MIT License)" in license_section
+    assert "THIRD_PARTY_NOTICES.md" in license_section and "tests/data/PROVENANCE.md" in license_section
+    notices = _read("THIRD_PARTY_NOTICES.md")
+    assert "Vector35/sample_plugin" in notices and "Permission is hereby granted, free of charge" in notices
+    release = _read(os.path.join(".github", "workflows", "release.yml"))
+    assert "Vector35/plugin_actions@v1" in release and release.startswith("# Cut a new release of this Binary Ninja plugin.")
+
+
+def test_test_data_provenance():
+    provenance = _read(os.path.join("tests", "data", "PROVENANCE.md"))
+    for name in ("tools/make_test_vectors.py", "PyCryptodome", "PyNaCl", "xtea", "xxtea", "pyzmq", "base58",
+                 "CryptDeriveKey", "RtlCompressBuffer", "FIPS-197", "SP 800-38A", "_reference.py"):
+        assert name in provenance, name
+    vectors = os.path.join(ROOT, "tests", "data", "vectors.json")
+    assert os.path.getsize(vectors) <= 64 * 1024
+    with open(vectors, encoding="utf-8") as handle:
+        document = json.load(handle)
+    assert document["generator"] == "tools/make_test_vectors.py" and "windows" in document
+    # no binaries and no third-party test suites in the repository
+    for directory, subdirectories, files in os.walk(ROOT):
+        subdirectories[:] = [name for name in subdirectories if name not in (".git", "__pycache__", ".pytest_cache")]
+        for name in files:
+            assert not name.lower().endswith((".exe", ".dll", ".sys", ".bin", ".dmp", ".bndb", ".so", ".dylib")), name
+
+
+def test_no_personal_or_machine_paths_in_shipped_files():
+    # a drive letter followed by Users, Tools or Documents and Settings, or a Unix home directory
+    drive = re.compile(r"(?i)\b[a-z]:[\\/]+(?:user[s]|tool[s]|documents and setting[s])[\\/]")
+    home = re.compile(r"(?:^|[\s\"'(])/(?:hom[e]|User[s])/[a-z]")
+    for directory, subdirectories, files in os.walk(ROOT):
+        subdirectories[:] = [name for name in subdirectories if name not in (".git", "__pycache__", ".pytest_cache")]
+        for name in files:
+            if name.endswith((".py", ".md", ".json", ".toml", ".yml")) or name in ("LICENSE", ".gitignore"):
+                path = os.path.join(directory, name)
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+                for pattern in (drive, home):
+                    found = pattern.search(text)
+                    assert found is None, (path, found and found.group(0))

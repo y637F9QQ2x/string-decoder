@@ -33,9 +33,7 @@ checked, and every step is validated by :mod:`.pipeline`.  Problems raise
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -61,8 +59,6 @@ __all__ = (
     "DecoderProfile",
     "dumps_profiles",
     "loads_profiles",
-    "save_profiles",
-    "load_profiles",
     "merge_profiles",
     "remove_profile",
     "find_profile",
@@ -372,38 +368,6 @@ def dumps_profiles(profiles: Iterable[DecoderProfile]) -> str:
     if len(text.encode("utf-8")) > MAX_FILE_BYTES:
         raise ParseError(f"profiles would exceed {MAX_FILE_BYTES} bytes")
     return text
-
-
-def save_profiles(path: str, profiles: Iterable[DecoderProfile]) -> None:
-    """Atomically write profiles to ``path`` (parent directories are created)."""
-    text = dumps_profiles(profiles)
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(prefix=".profiles-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-
-
-def load_profiles(path: str, *, missing_ok: bool = True) -> List[DecoderProfile]:
-    """Read profiles from ``path``; a missing file gives ``[]`` unless ``missing_ok`` is False."""
-    try:
-        with open(path, "rb") as stream:
-            raw = stream.read(MAX_FILE_BYTES + 1)
-    except FileNotFoundError:
-        if missing_ok:
-            return []
-        raise
-    if len(raw) > MAX_FILE_BYTES:
-        raise ParseError(f"profiles file is larger than {MAX_FILE_BYTES} bytes")
-    return loads_profiles(raw)
 
 
 def find_profile(profiles: Sequence[DecoderProfile], name: str) -> Optional[DecoderProfile]:

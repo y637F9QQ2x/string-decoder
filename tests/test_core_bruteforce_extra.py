@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import random
+import tracemalloc
+
 import pytest
 
 from string_decoder.core import bruteforce as B
 from string_decoder.core import ciphers as C
+from string_decoder.core import textcodecs as T
 from string_decoder.core.bruteforce import DEFAULT_FAMILIES, Candidate, brute_force, brute_force_many, solve_xor_key
 from string_decoder.core.errors import ParseError
 from string_decoder.core.recipe import format_recipe, parse_recipe
@@ -151,3 +155,108 @@ def test_joint_input_limit(monkeypatch):
     monkeypatch.setattr(B, "MAX_INPUT_BYTES", 4)
     with pytest.raises(ParseError):
         brute_force_many([b"abc", b"abc"])
+
+
+# ---------------------------------------------------------------------------
+# duplicate outputs, memory, cancellation and the pre-recipe limit
+# ---------------------------------------------------------------------------
+
+def _texts(count: int, length: int, seed: int) -> list:
+    rng = random.Random(seed)
+    words = [b"kernel32", b"dll", b"Virtual", b"Alloc", b"Software", b"Microsoft", b"cmd", b"exe", b"http", b"gate"]
+    strings = []
+    for _ in range(count):
+        parts, size = [], 0
+        while size < length:
+            parts.append(rng.choice(words) + b" ")
+            size += len(parts[-1])
+        strings.append(b"".join(parts)[:length])
+    return strings
+
+
+def test_duplicate_outputs_are_detected_by_digest_as_by_the_outputs_themselves():
+    rng = random.Random(5)
+    heads = [bytes(rng.choice(b"\x00\xff\x01\x80" + bytes(range(0x41, 0x5B))) for _ in range(64)) for _ in range(200)]
+    for family in [name for name in EVERYDAY if name != "xor_multi"]:
+        by_tuple, by_digest = set(), set()
+        kept_tuple, kept_digest = [], []
+        for index, (_, outputs) in enumerate(B._enumerate(family, heads)):
+            if outputs not in by_tuple:
+                by_tuple.add(outputs)
+                kept_tuple.append(index)
+            digest = B._outputs_digest(outputs)
+            if digest not in by_digest:
+                by_digest.add(digest)
+                kept_digest.append(index)
+        assert kept_digest == kept_tuple, family
+    # the digest is length-prefixed: the same bytes split differently are different outputs
+    assert B._outputs_digest((b"ab", b"c")) != B._outputs_digest((b"a", b"bc"))
+    assert len(B._outputs_digest((b"x" * 1000,) * 100)) == 16
+
+
+def test_joint_brute_force_results_are_unchanged_by_the_digest(monkeypatch):
+    strings = [C.xor_single(text, 0x5A) for text in _texts(12, 64, 1)]
+    multi = [C.xor_multi(text, b"\x13\x37\xc0\xde") for text in _texts(8, 40, 2)]
+    new = [brute_force_many(strings, list(EVERYDAY), terminator="auto", top=10),
+           brute_force_many(multi, list(EVERYDAY), terminator="auto", top=10)]
+    monkeypatch.setattr(B, "_outputs_digest", lambda outputs: tuple(outputs))  # the outputs themselves, as before
+    old = [brute_force_many(strings, list(EVERYDAY), terminator="auto", top=10),
+           brute_force_many(multi, list(EVERYDAY), terminator="auto", top=10)]
+    assert new == old
+    assert [(dict(item.config), item.score) for item in new[0]] == [(dict(item.config), item.score) for item in old[0]]
+    assert dict(new[0][0].config) == {"name": "xor_single", "key": 0x5A}
+    assert dict(new[1][0].config) == {"name": "xor_multi", "key": "1337c0de", "offset": 0}
+
+
+def test_seen_outputs_do_not_accumulate_in_memory():
+    rng = random.Random(9)
+    data = [bytes(rng.randrange(256) for _ in range(128)) for _ in range(1000)]
+    tracemalloc.start()
+    try:
+        brute_force_many(data, ["xor_rol", "rol_xor"])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # 3,570 keys x 128 KiB of outputs would be about 450 MiB if every candidate's outputs were kept
+    assert peak < 16 * 1024 * 1024
+
+
+def test_only_the_first_of_identical_outputs_is_kept():
+    secret = C.not_bytes(b"GetProcAddress")  # "not" and xor_single(0xff) give the same output
+    first = [dict(item.config) for item in brute_force(secret, ["xor_single", "not"], top=300)
+             if item.output == b"GetProcAddress"]
+    assert first == [{"name": "xor_single", "key": 0xFF}]
+    first = [dict(item.config) for item in brute_force(secret, ["not", "xor_single"], top=300)
+             if item.output == b"GetProcAddress"]
+    assert first == [{"name": "not"}]
+
+
+def test_finishing_stops_when_cancelled():
+    secret = C.xor_single(b"GetProcAddress kernel32.dll", 0x21)
+    full = brute_force(secret, ["xor_single"], top=10)
+    assert len(full) > 1
+    cancelled = brute_force(secret, ["xor_single"], top=10, should_cancel=lambda: True)
+    assert len(cancelled) <= 1 and cancelled[0] == full[0]  # the best candidate is still decoded in full
+    calls = []
+
+    def cancel_after_two():
+        calls.append(1)
+        return len(calls) > 2
+
+    partial = brute_force(secret, ["xor_single"], top=10, should_cancel=cancel_after_two)
+    assert partial == full[:len(partial)] and len(partial) == 3
+
+
+def test_pre_recipe_output_is_limited_in_total():
+    bomb = T.zlib_compress(bytes(9 * 1024 * 1024))  # a few KiB that inflate to 9 MiB
+    assert len(bomb) < 64 * 1024
+    with pytest.raises(ParseError) as info:
+        brute_force_many([bomb, bomb], ["xor_single"], pre=parse_recipe("zlib_decompress"))
+    assert "pre-recipe output is limited to" in str(info.value)
+    assert B.MAX_PRE_OUTPUT_BYTES == 16 * 1024 * 1024 and "MAX_PRE_OUTPUT_BYTES" in B.__all__
+    # 1 MiB of Base64 (the whole input budget) still decodes and is searched
+    plain = b"".join(_texts(1, 786432, 3))
+    encoded = C.base64_encode(C.xor_single(plain, 0x21))
+    assert len(encoded) == B.MAX_INPUT_BYTES
+    best = brute_force(encoded, ["xor_single"], pre=parse_recipe("base64_decode"), top=1)[0]
+    assert dict(best.config) == {"name": "xor_single", "key": 0x21} and best.output == plain

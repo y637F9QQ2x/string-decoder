@@ -10,10 +10,14 @@ from __future__ import annotations
 import functools
 import json
 import math
+import os
+import pathlib
+import re
+import tempfile
 import threading
 import traceback
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import binaryninja
 from binaryninja import (
@@ -31,13 +35,16 @@ from binaryninja import (
 )
 
 from . import bn_adapter as adapter
-from .core.bruteforce import DEFAULT_FAMILIES, FAMILIES, MAX_KEY_LENGTH, SLOW_FAMILIES, Candidate, brute_force_many
+from .core import profiles as _profiles
+from .core.bruteforce import (
+    DEFAULT_FAMILIES, FAMILIES, MAX_KEY_LENGTH, MAX_SAMPLES, SLOW_FAMILIES, Candidate, brute_force_many,
+)
 from .core.bruteforce import MAX_INPUT_BYTES as BRUTE_FORCE_MAX_INPUT
 from .core.errors import DecoderError, ParseError
 from .core.extract import DEFAULT_MAX_LENGTH, LAYOUTS, LENGTH_UNITS, MAX_LENGTH_DELTA, MAX_STRING_BYTES, TERMINATORS
 from .core.pipeline import TransformPipeline, step_names, step_spec
 from .core.profiles import (
-    INDIRECTIONS, DecoderProfile, find_profile, load_profiles, merge_profiles, remove_profile, save_profiles,
+    INDIRECTIONS, DecoderProfile, dumps_profiles, find_profile, loads_profiles, merge_profiles, remove_profile,
 )
 from .core.recipe import format_recipe, parse_recipe
 from .core.report import (
@@ -55,6 +62,8 @@ __all__ = [
     "Selection",
     "COMMANDS",
     "SETTINGS",
+    "GROUP",
+    "LEGACY_GROUP",
     "cmd_decode_selection",
     "cmd_decode_selection_table",
     "cmd_decode_at",
@@ -75,6 +84,8 @@ __all__ = [
     "cmd_export_profiles",
     "cmd_list_steps",
     "cmd_clear",
+    "save_profiles",
+    "load_profiles",
 ]
 
 _REGISTERED = False
@@ -82,7 +93,10 @@ _PROFILE_LOCK = threading.Lock()
 _SESSION_INPUTS: Dict[str, Any] = {}
 _RECOGNIZER: List[Any] = []
 
-GROUP = "stringDecoder"
+#: Settings group; every key is ``string_decoder.<name>``.
+GROUP = "string_decoder"
+#: The group of earlier releases (keys ``stringDecoder.<name>``); see :func:`_setting`.
+LEGACY_GROUP = "stringDecoder"
 TITLE = "String Decoder"
 MENU = "String Decoder\\"
 RECIPE_CHOICE = "Recipe below"
@@ -106,25 +120,38 @@ AGGREGATE_CHOICES = ("Mean score of all strings", "Lowest score of any string")
 _NOT_PERSISTED = ["SettingsProjectScope", "SettingsResourceScope"]
 
 
-def _setting(title: str, kind: str, default: Any, description: str, **extra: Any) -> dict:
-    props = {"title": title, "type": kind, "default": default, "description": description, "ignore": _NOT_PERSISTED}
+def _key(name: str) -> str:
+    """The settings key of ``name``: ``string_decoder.<name>``."""
+    return f"{GROUP}.{name}"
+
+
+def _setting(name: str, title: str, kind: str, default: Any, description: str, **extra: Any) -> Tuple[str, dict]:
+    """``(key, schema properties)`` of one setting.
+
+    The key of earlier releases (``stringDecoder.<name>``) is listed under
+    ``aliases``, Binary Ninja's schema property for deprecated keys: a value
+    saved under the old key is read as the value of the new one, so nobody
+    loses a setting on upgrade.
+    """
+    props = {"title": title, "type": kind, "default": default, "description": description, "ignore": _NOT_PERSISTED,
+             "aliases": [f"{LEGACY_GROUP}.{name}"]}
     props.update(extra)
-    return props
+    return _key(name), props
 
 
 SETTINGS: Tuple[Tuple[str, dict], ...] = (
-    ("stringDecoder.defaultRecipe", _setting(
-        "Default recipe", "string", "",
+    _setting(
+        "defaultRecipe", "Default recipe", "string", "",
         "Recipe pre-filled in the decode dialogs when this binary has no last-used recipe, for example "
         "'xor_single(0x55) | base64_decode'. Use 'List recipe steps' for the available steps.",
-    )),
-    ("stringDecoder.scoreThreshold", _setting(
-        "Score threshold", "number", DEFAULT_THRESHOLD,
+    ),
+    _setting(
+        "scoreThreshold", "Score threshold", "number", DEFAULT_THRESHOLD,
         "Decoded strings scoring above this value (0 to 1) count as plausible. Profiles carry their own threshold.",
         minValue=0, maxValue=1,
-    )),
-    ("stringDecoder.stringLayout", _setting(
-        "String layout", "string", "cstring",
+    ),
+    _setting(
+        "stringLayout", "String layout", "string", "cstring",
         "How encoded strings are stored when only their address is known.",
         enum=list(LAYOUTS),
         enumDescriptions=[
@@ -134,82 +161,82 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
             "32-bit length stored before the string (Delphi AnsiString)",
             "32-bit UTF-16 character count stored before the string (Delphi UnicodeString)",
         ],
-    )),
-    ("stringDecoder.terminator", _setting(
-        "Decoded terminator", "string", "auto",
+    ),
+    _setting(
+        "terminator", "Decoded terminator", "string", "auto",
         "Where decoded output is cut. 'auto' cuts UTF-16 text at the first NUL UTF-16 unit and other text at the "
         "first NUL byte.",
         enum=list(TERMINATORS),
         enumDescriptions=["UTF-16 text at a NUL unit, other text at a NUL byte", "Keep all decoded bytes",
                           "Cut at the first NUL byte", "Cut at the first NUL UTF-16 unit"],
-    )),
-    ("stringDecoder.maxLength", _setting(
-        "Maximum string length", "number", DEFAULT_MAX_LENGTH,
+    ),
+    _setting(
+        "maxLength", "Maximum string length", "number", DEFAULT_MAX_LENGTH,
         "Most bytes read for one encoded string (also the default length for the fixed layout and the cap for "
         "length arguments).",
         minValue=1, maxValue=MAX_STRING_BYTES,
-    )),
-    ("stringDecoder.addComments", _setting(
-        "Add comments", "boolean", True,
+    ),
+    _setting(
+        "addComments", "Add comments", "boolean", True,
         "Write the decoded text as a comment at the string and at the call site.",
-    )),
-    ("stringDecoder.commentLength", _setting(
-        "Comment length", "number", MAX_PREVIEW,
+    ),
+    _setting(
+        "commentLength", "Comment length", "number", MAX_PREVIEW,
         "Longest decoded text written into a comment (longer text ends with '...'; the full text is kept in the "
         "results, see Results > Export decoded strings).",
         minValue=16, maxValue=4096,
-    )),
-    ("stringDecoder.onlyPlausible", _setting(
-        "Only annotate plausible results", "boolean", True,
+    ),
+    _setting(
+        "onlyPlausible", "Only annotate plausible results", "boolean", True,
         "Default of the 'Annotate' choice in the decode dialogs: skip results at or below the score threshold.",
-    )),
-    ("stringDecoder.skipTruncated", _setting(
-        "Skip truncated strings", "boolean", False,
+    ),
+    _setting(
+        "skipTruncated", "Skip truncated strings", "boolean", False,
         "Do not annotate strings that had no terminator within the maximum length.",
-    )),
-    ("stringDecoder.highlightCallSites", _setting(
-        "Highlight call sites", "boolean", False,
+    ),
+    _setting(
+        "highlightCallSites", "Highlight call sites", "boolean", False,
         "Highlight decoded call sites in green.",
-    )),
-    ("stringDecoder.addTags", _setting(
-        "Add tags", "boolean", True,
+    ),
+    _setting(
+        "addTags", "Add tags", "boolean", True,
         "Tag decoded strings and call sites with a 'Decoded string' tag (browse them in the Tags view).",
-    )),
-    ("stringDecoder.nameStrings", _setting(
-        "Name decoded strings", "boolean", False,
+    ),
+    _setting(
+        "nameStrings", "Name decoded strings", "boolean", False,
         "Define a str_<text> symbol and a sized data variable at each decoded string (user names are kept).",
-    )),
-    ("stringDecoder.inlineStrings", _setting(
-        "Show decoded strings in decompiled code", "boolean", True,
+    ),
+    _setting(
+        "inlineStrings", "Show decoded strings in decompiled code", "boolean", True,
         "Show decoded text where decompiled code uses the encoded string's address (affected functions are "
         "reanalyzed after decoding). Turning it off also removes the string recognizer after a restart, which "
         "saves a little analysis time.",
-    )),
-    ("stringDecoder.patchBytes", _setting(
-        "Patch decoded bytes", "boolean", False,
+    ),
+    _setting(
+        "patchBytes", "Patch decoded bytes", "boolean", False,
         "Overwrite encoded bytes with the decoded bytes: only the decoded string and its terminator (whole blocks "
         "for block ciphers). You are asked before anything is patched; Undo reverts it.",
-    )),
-    ("stringDecoder.followWrappers", _setting(
-        "Follow wrapper functions", "boolean", True,
+    ),
+    _setting(
+        "followWrappers", "Follow wrapper functions", "boolean", True,
         "When a call passes its own caller's parameter to the decryptor, decode the calls of that wrapper instead.",
-    )),
-    ("stringDecoder.bruteForceFamilies", _setting(
-        "Brute-force families", "array", list(PLUGIN_DEFAULT_FAMILIES),
+    ),
+    _setting(
+        "bruteForceFamilies", "Brute-force families", "array", list(PLUGIN_DEFAULT_FAMILIES),
         "Cipher families tried by the brute-force commands: " + ", ".join(FAMILIES) + ". "
         "xor_add, add_xor and xor_rolling try about 65,000 keys each and are slow.",
         sorted=False,
-    )),
-    ("stringDecoder.bruteForceTop", _setting(
-        "Brute-force results", "number", 10,
+    ),
+    _setting(
+        "bruteForceTop", "Brute-force results", "number", 10,
         "Number of brute-force candidates shown.",
         minValue=1, maxValue=MAX_TOP,
-    )),
-    ("stringDecoder.bruteForceMaxKeyLength", _setting(
-        "Brute-force maximum XOR key length", "number", 16,
+    ),
+    _setting(
+        "bruteForceMaxKeyLength", "Brute-force maximum XOR key length", "number", 16,
         "Longest repeating key the xor_multi family tries.",
         minValue=2, maxValue=MAX_KEY_LENGTH,
-    )),
+    ),
 )
 
 
@@ -272,44 +299,44 @@ def read_config() -> Config:
             warnings.append(f"could not read {key}: {exc}")
             return default
 
-    threshold = get("stringDecoder.scoreThreshold", "get_double", DEFAULT_THRESHOLD)
+    threshold = get(_key("scoreThreshold"), "get_double", DEFAULT_THRESHOLD)
     if not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
         warnings.append(f"score threshold {threshold!r} ignored")
         threshold = DEFAULT_THRESHOLD
-    layout = get("stringDecoder.stringLayout", "get_string", "cstring")
+    layout = get(_key("stringLayout"), "get_string", "cstring")
     if layout not in LAYOUTS:
         warnings.append(f"unknown string layout {layout!r} ignored")
         layout = "cstring"
-    terminator = get("stringDecoder.terminator", "get_string", "auto")
+    terminator = get(_key("terminator"), "get_string", "auto")
     if terminator not in TERMINATORS:
         warnings.append(f"unknown terminator {terminator!r} ignored")
         terminator = "auto"
     families: List[str] = []
-    for family in get("stringDecoder.bruteForceFamilies", "get_string_list", list(PLUGIN_DEFAULT_FAMILIES)):
+    for family in get(_key("bruteForceFamilies"), "get_string_list", list(PLUGIN_DEFAULT_FAMILIES)):
         if family in FAMILIES and family not in families:
             families.append(family)
         else:
             warnings.append(f"brute-force family {family!r} ignored")
     return Config(
-        default_recipe=str(get("stringDecoder.defaultRecipe", "get_string", "") or ""),
+        default_recipe=str(get(_key("defaultRecipe"), "get_string", "") or ""),
         threshold=float(threshold),
         layout=layout,
         terminator=terminator,
-        max_length=_bounded(get("stringDecoder.maxLength", "get_integer", DEFAULT_MAX_LENGTH), 1, MAX_STRING_BYTES,
+        max_length=_bounded(get(_key("maxLength"), "get_integer", DEFAULT_MAX_LENGTH), 1, MAX_STRING_BYTES,
                             DEFAULT_MAX_LENGTH),
-        add_comments=bool(get("stringDecoder.addComments", "get_bool", True)),
-        comment_length=_bounded(get("stringDecoder.commentLength", "get_integer", MAX_PREVIEW), 16, 4096, MAX_PREVIEW),
-        only_plausible=bool(get("stringDecoder.onlyPlausible", "get_bool", True)),
-        skip_truncated=bool(get("stringDecoder.skipTruncated", "get_bool", False)),
-        highlight=bool(get("stringDecoder.highlightCallSites", "get_bool", False)),
-        tags=bool(get("stringDecoder.addTags", "get_bool", True)),
-        name_strings=bool(get("stringDecoder.nameStrings", "get_bool", False)),
-        inline_strings=bool(get("stringDecoder.inlineStrings", "get_bool", True)),
-        patch=bool(get("stringDecoder.patchBytes", "get_bool", False)),
-        follow_wrappers=bool(get("stringDecoder.followWrappers", "get_bool", True)),
+        add_comments=bool(get(_key("addComments"), "get_bool", True)),
+        comment_length=_bounded(get(_key("commentLength"), "get_integer", MAX_PREVIEW), 16, 4096, MAX_PREVIEW),
+        only_plausible=bool(get(_key("onlyPlausible"), "get_bool", True)),
+        skip_truncated=bool(get(_key("skipTruncated"), "get_bool", False)),
+        highlight=bool(get(_key("highlightCallSites"), "get_bool", False)),
+        tags=bool(get(_key("addTags"), "get_bool", True)),
+        name_strings=bool(get(_key("nameStrings"), "get_bool", False)),
+        inline_strings=bool(get(_key("inlineStrings"), "get_bool", True)),
+        patch=bool(get(_key("patchBytes"), "get_bool", False)),
+        follow_wrappers=bool(get(_key("followWrappers"), "get_bool", True)),
         families=tuple(families) or PLUGIN_DEFAULT_FAMILIES,
-        top=_bounded(get("stringDecoder.bruteForceTop", "get_integer", 10), 1, MAX_TOP, 10),
-        max_key_length=_bounded(get("stringDecoder.bruteForceMaxKeyLength", "get_integer", 16), 2, MAX_KEY_LENGTH, 16),
+        top=_bounded(get(_key("bruteForceTop"), "get_integer", 10), 1, MAX_TOP, 10),
+        max_key_length=_bounded(get(_key("bruteForceMaxKeyLength"), "get_integer", 16), 2, MAX_KEY_LENGTH, 16),
         warnings=tuple(warnings),
     )
 
@@ -317,6 +344,68 @@ def read_config() -> Config:
 # ---------------------------------------------------------------------------
 # profiles on disk
 # ---------------------------------------------------------------------------
+
+#: Name prefix and suffix of the temporary file :func:`save_profiles` writes next to the profiles file.
+_TEMPORARY_PREFIX = ".profiles-"
+_TEMPORARY_SUFFIX = ".tmp"
+
+
+def _remove_own_temporary_file(path: str, directory: str) -> None:
+    """Delete the temporary file a failed :func:`save_profiles` call created: the plugin's only file deletion.
+
+    Allowlist: :func:`save_profiles` passes the name ``tempfile.mkstemp``
+    returned to it in the same call, and only a file directly in
+    ``directory`` whose name has :data:`_TEMPORARY_PREFIX` and
+    :data:`_TEMPORARY_SUFFIX` is removed.  Any other path is left alone (and
+    logged).  A file that cannot be removed is left behind: the caller's own
+    error matters more.
+    """
+    candidate = pathlib.Path(path)
+    same_directory = (os.path.normcase(os.path.dirname(os.path.abspath(path)))
+                      == os.path.normcase(os.path.abspath(directory)))
+    if not (same_directory and candidate.name.startswith(_TEMPORARY_PREFIX)
+            and candidate.name.endswith(_TEMPORARY_SUFFIX)):
+        adapter.log("warn", f"not deleting {path}: it is not a temporary profiles file of this plugin")
+        return
+    try:
+        candidate.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def save_profiles(path: str, profiles: Iterable[DecoderProfile]) -> None:
+    """Atomically write profiles to ``path`` (parent directories are created)."""
+    text = dumps_profiles(profiles)
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=_TEMPORARY_PREFIX, suffix=_TEMPORARY_SUFFIX, dir=directory)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        _remove_own_temporary_file(temporary, directory)  # the file mkstemp created just above, nothing else
+        raise
+
+
+def load_profiles(path: str, *, missing_ok: bool = True) -> List[DecoderProfile]:
+    """Read profiles from ``path``; a missing file gives ``[]`` unless ``missing_ok`` is False.
+
+    At most :data:`~.core.profiles.MAX_FILE_BYTES` (plus one, to detect a
+    larger file) are read; :func:`~.core.profiles.loads_profiles` parses them.
+    """
+    limit = _profiles.MAX_FILE_BYTES
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read(limit + 1)
+    except FileNotFoundError:
+        if missing_ok:
+            return []
+        raise
+    if len(raw) > limit:
+        raise ParseError(f"profiles file is larger than {limit} bytes")
+    return loads_profiles(raw)
+
 
 def _profiles_file() -> str:
     path = adapter.profiles_path()
@@ -496,10 +585,14 @@ class _Form:
 
 @dataclass(frozen=True)
 class Selection:
-    """The decoder the user picked: a pipeline, its threshold and a label for reports."""
+    """The decoder the user picked: a pipeline, its threshold and a label for reports.
+
+    ``threshold`` is None only for reports of results decoded with different
+    thresholds ("Re-run bound decoders").
+    """
 
     pipeline: TransformPipeline
-    threshold: float
+    threshold: Optional[float]
     label: str
     profile: Optional[DecoderProfile] = None
 
@@ -608,14 +701,17 @@ def _confirm_patch(results: Sequence[adapter.Decoded], options: adapter.ApplyOpt
     return options
 
 
-def _summary(applied: adapter.ApplyResult, options: adapter.ApplyOptions, threshold: float) -> List[str]:
+def _summary(applied: adapter.ApplyResult, options: adapter.ApplyOptions, threshold: Optional[float]) -> List[str]:
+    """Summary lines of a run; ``threshold`` is None when the results were decoded with different thresholds."""
     if options.preview:
         return ["Preview only: nothing was written to the binary."]
     lines = [f"{applied.string_comments} string comment(s), {applied.call_comments} call-site comment(s), "
              f"{applied.tags} tag(s), {applied.highlights} highlight(s), {applied.symbols} name(s), "
              f"{applied.patched} patch(es) written."]
     if applied.below_threshold:
-        lines.append(f"{applied.below_threshold} result(s) scoring {threshold:.2f} or less were not annotated "
+        scoring = (f"scoring {threshold:.2f} or less" if threshold is not None
+                   else "at or below their decryptor's threshold")
+        lines.append(f"{applied.below_threshold} result(s) {scoring} were not annotated "
                      "(Annotate: plausible results only). Choose 'All successful results' to write them.")
     if applied.errors:
         lines.append(f"{applied.errors} result(s) failed to decode and were not annotated.")
@@ -759,11 +855,22 @@ def cmd_decode_selection_table(bv: Any, start: int, length: int) -> Optional[Dec
 
     def work(task: DecoderTask) -> List[adapter.Decoded]:
         task.report(f"decoding the table at 0x{start:x}")
+
+        def report(done: int, total: int) -> None:
+            task.report(f"decoding the table at 0x{start:x} ({done}/{total})")
+
         results = adapter.decode_selection_table(bv, start, length, selection.pipeline, kind, stride=stride,
                                                  length_size=length_size, source=source,
-                                                 threshold=selection.threshold, terminator=terminator)
+                                                 threshold=selection.threshold, terminator=terminator,
+                                                 progress=report, should_cancel=lambda: task.cancelled)
         results = [replace(item, recipe=selection.label) for item in results]
-        return _finish(bv, task, f"table at 0x{start:x}", results, selection, config, annotate)
+        notes = []
+        if length > adapter.MAX_TABLE_BLOB:
+            notes.append(f"Only the first {adapter.MAX_TABLE_BLOB} of {length} selected bytes were decoded.")
+        if task.cancelled:
+            notes.append(f"Cancelled after {len(results)} entries; results are partial.")
+            adapter.log("info", "decoding the table cancelled; annotating the results so far")
+        return _finish(bv, task, f"table at 0x{start:x}", results, selection, config, annotate, notes)
 
     return _start("decode table", work)
 
@@ -1044,6 +1151,10 @@ def cmd_rerun_bindings(bv: Any) -> Optional[DecoderTask]:
         _message("No decryptor has been decoded in this binary yet. Use 'Decode all calls to this function' first.")
         return None
     config = read_config()
+    # each decryptor is decoded with its own threshold: the report names one only when they all share it
+    thresholds = {value for value in (_binding_threshold(binding) for binding in bindings.values())
+                  if value is not None}
+    shown = next(iter(thresholds)) if len(thresholds) == 1 else None
 
     def work(task: DecoderTask) -> List[adapter.Decoded]:
         results: List[adapter.Decoded] = []
@@ -1057,10 +1168,18 @@ def cmd_rerun_bindings(bv: Any) -> Optional[DecoderTask]:
                 results += _binding_run(bv, task, start, binding)
             except (DecoderError, KeyError, TypeError, ValueError) as exc:
                 notes.append(f"decryptor at 0x{start:x} skipped: {exc}")
-        selection = Selection(TransformPipeline(), config.threshold, f"{len(bindings)} bound decryptor(s)")
+        selection = Selection(TransformPipeline(), shown, f"{len(bindings)} bound decryptor(s)")
         return _finish(bv, task, "bound decoders", results, selection, config, None, notes)
 
     return _start("re-run bound decoders", work)
+
+
+def _binding_threshold(binding: Dict[str, Any]) -> Optional[float]:
+    """The threshold a binding decodes with (None when it is unusable; the run then skips the binding)."""
+    try:
+        return float(binding.get("threshold", DEFAULT_THRESHOLD))
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1371,11 +1490,15 @@ def cmd_brute_force_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
         return None
 
     def samples(task: DecoderTask) -> Tuple[List[bytes], Optional[int], List[str]]:
-        strings, total = adapter.call_site_strings(bv, func, call_options, source)
+        strings, total = adapter.call_site_strings(bv, func, call_options, source,
+                                                   should_cancel=lambda: task.cancelled)
         notes = [f"{len(strings)} distinct string(s) from {total} call(s)."]
         budget = 0
-        kept = []
+        kept: List[bytes] = []
         for item in strings:
+            if len(kept) >= MAX_SAMPLES:
+                notes.append(f"Only the first {len(kept)} strings were used (at most {MAX_SAMPLES} strings).")
+                break
             if budget + len(item) > BRUTE_FORCE_MAX_INPUT:
                 notes.append(f"Only the first {len(kept)} strings were used (input limit).")
                 break
@@ -1405,15 +1528,31 @@ def _records_or_message(bv: Any) -> List[Dict[str, Any]]:
     return records
 
 
-def records_report(records: Sequence[Dict[str, Any]]) -> Tuple[str, str]:
-    """Markdown and plain text of stored result records."""
-    lines = [f"# {TITLE}: last results", "", f"{len(records)} string(s)", "",
-             "| Address | Call site | Function | Score | Plausible | Encoding | Annotated | Decoded |",
-             "|---|---|---|---|---|---|---|---|"]
+_HEX_ADDRESS = re.compile(r"0x[0-9a-f]{1,16}")
+
+
+def _truncation_note(truncated: int) -> str:
+    return (f"{truncated} result(s) were stored without their full output (results size limit); decode them again "
+            "for the full text and bytes.")
+
+
+def records_report(records: Sequence[Dict[str, Any]], truncated: int = 0) -> Tuple[str, str]:
+    """Markdown and plain text of stored result records.
+
+    The records come from the database, which may be crafted: only real hex
+    addresses become links, and every other value is escaped.
+    """
+    lines = [f"# {TITLE}: last results", "", f"{len(records)} string(s)", ""]
+    if truncated:
+        lines += [md_escape(_truncation_note(truncated)), ""]
+    lines += ["| Address | Call site | Function | Score | Plausible | Encoding | Annotated | Decoded |",
+              "|---|---|---|---|---|---|---|---|"]
     plain = []
 
     def link(value: Any) -> str:
-        return f"[{value}](binaryninja://?expr={value})" if isinstance(value, str) and value.startswith("0x") else "-"
+        if isinstance(value, str) and _HEX_ADDRESS.fullmatch(value):
+            return f"[{value}](binaryninja://?expr={value})"
+        return md_escape(escape_text(str(value))) if value else "-"
 
     for record in records:
         text = record.get("text")
@@ -1421,10 +1560,11 @@ def records_report(records: Sequence[Dict[str, Any]]) -> Tuple[str, str]:
         score = record.get("score") if isinstance(record.get("score"), (int, float)) else 0.0
         cells = [link(record.get("address")), link(record.get("call_site")),
                  md_escape(escape_text(str(record.get("function") or "-"))), f"{score:.3f}",
-                 "yes" if record.get("plausible") else "no", md_escape(str(record.get("encoding") or "-")),
+                 "yes" if record.get("plausible") else "no",
+                 md_escape(escape_text(str(record.get("encoding") or "-"), 32)),
                  md_escape(escape_text(str(record.get("status") or "-"))), md_escape(shown)]
         lines.append("| " + " | ".join(cells) + " |")
-        plain.append(f"{record.get('address') or '-'}  {score:.3f}  {shown}")
+        plain.append(f"{escape_text(str(record.get('address') or '-'))}  {score:.3f}  {shown}")
     return "\n".join(lines) + "\n", "\n".join(plain) + "\n"
 
 
@@ -1433,13 +1573,16 @@ def cmd_show_results(bv: Any) -> Optional[int]:
     records = _records_or_message(bv)
     if not records:
         return None
-    markdown, plaintext = records_report(records)
+    markdown, plaintext = records_report(records, adapter.results_truncated(bv))
     _show(bv, f"{TITLE}: last results", markdown, plaintext)
     return len(records)
 
 
-def cmd_export_results(bv: Any) -> Optional[int]:
-    """Write the last results to a JSON or CSV file (CSV when the name ends in .csv)."""
+def cmd_export_results(bv: Any) -> Optional[DecoderTask]:
+    """Write the last results to a JSON or CSV file (CSV when the name ends in .csv) in a background task.
+
+    The task's ``outcome`` is the number of exported strings (None when nothing was written).
+    """
     records = _records_or_message(bv)
     if not records:
         return None
@@ -1447,15 +1590,22 @@ def cmd_export_results(bv: Any) -> Optional[int]:
                                                      "decoded-strings.json"))
     if not path:
         return None
-    text = export_csv(records) if path.lower().endswith(".csv") else export_json(records, TITLE)
-    try:
-        with open(path, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-    except OSError as exc:
-        _error(f"Decoded strings not exported: {exc}")
-        return None
-    _message(f"Exported {len(records)} decoded string(s) to {path}.")
-    return len(records)
+    truncated = adapter.results_truncated(bv)
+
+    def work(task: DecoderTask) -> Optional[int]:
+        task.report(f"exporting {len(records)} decoded string(s)")
+        text = export_csv(records) if path.lower().endswith(".csv") else export_json(records, TITLE)
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(text)
+        except OSError as exc:
+            _error(f"Decoded strings not exported: {exc}")
+            return None
+        note = f" {_truncation_note(truncated)}" if truncated else ""
+        _message(f"Exported {len(records)} decoded string(s) to {path}.{note}")
+        return len(records)
+
+    return _start("export results", work)
 
 
 def cmd_save_output(bv: Any) -> Optional[int]:
@@ -1653,21 +1803,31 @@ def cmd_list_steps(bv: Any) -> str:
     return markdown
 
 
-def cmd_clear(bv: Any) -> int:
-    """Remove String Decoder comments, highlights, tags and names from this binary (asks first)."""
+def cmd_clear(bv: Any) -> Optional[DecoderTask]:
+    """Remove String Decoder comments, highlights, tags and names from this binary (asks first).
+
+    The removal runs in a background task whose ``outcome`` is the number of
+    comment lines removed; None when there was nothing to remove or the
+    question was declined.
+    """
     counts = adapter.count_annotations(bv)
     total = counts.comments + counts.highlights + counts.tags + counts.symbols + counts.types
     if not total:
         _message("String Decoder has not annotated this binary (or its annotations were already cleared).")
-        return 0
+        return None
     if not _confirm(f"Remove {counts.comments} String Decoder comment line(s), {counts.highlights} highlight(s), "
                     f"{counts.tags} tag(s) and {counts.symbols} name(s)? Patched bytes stay patched (use Undo)."):
-        return 0
-    cleared = adapter.clear_annotations_report(bv)
-    _message(f"Removed {cleared.comments} comment line(s), {cleared.highlights} highlight(s), {cleared.tags} tag(s), "
-             f"{cleared.symbols} name(s) and {cleared.types} data type(s). Patched bytes were not reverted "
-             "(use Undo for that).")
-    return cleared.comments
+        return None
+
+    def work(task: DecoderTask) -> int:
+        task.report(f"removing {total} annotation(s)")
+        cleared = adapter.clear_annotations_report(bv)
+        _message(f"Removed {cleared.comments} comment line(s), {cleared.highlights} highlight(s), {cleared.tags} "
+                 f"tag(s), {cleared.symbols} name(s) and {cleared.types} data type(s). Patched bytes were not "
+                 "reverted (use Undo for that).")
+        return cleared.comments
+
+    return _start("clear annotations", work)
 
 
 # ---------------------------------------------------------------------------
@@ -1745,7 +1905,8 @@ def _register_settings() -> None:
     settings = Settings()
     settings.register_group(GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja returns False for a key that is already registered (a second load in one process)
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.log("warn", f"could not register setting {key}")
 
 
@@ -1796,8 +1957,8 @@ def _make_recognizer(custom_type: Any) -> Any:
 def _inline_strings_enabled() -> bool:
     try:
         settings = Settings()
-        if settings.contains("stringDecoder.inlineStrings"):
-            return bool(settings.get_bool("stringDecoder.inlineStrings"))
+        if settings.contains(_key("inlineStrings")):
+            return bool(settings.get_bool(_key("inlineStrings")))
     except Exception:  # pragma: no cover - defensive: settings backend failure
         pass
     return True

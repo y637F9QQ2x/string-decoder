@@ -11,7 +11,7 @@ from string_decoder.core.errors import ParseError
 from string_decoder.core.recipe import parse_recipe
 from string_decoder.core.report import candidates_report
 
-WIDE_TEXTS = ["CreateRemoteThread", "C:\\Users\\Public\\Documents\\update.exe", "http://evil.example.com/gate.php",
+WIDE_TEXTS = ["CreateRemoteThread", "C:\\ProgramData\\Documents\\update.exe", "http://evil.example.com/gate.php",
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"]
 KEYS = [b"AB12", b"K3y!", bytes.fromhex("1337be"), b"secretkey"]
 
@@ -54,7 +54,7 @@ def test_ascii_run_key_with_a_four_byte_key():
     (b"https://185.12.34.56:8443/api/v1/beacon", bytes.fromhex("1337c0de42")),
     (b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", bytes.fromhex("deadbeef0102")),
     (b"The quick brown fox jumps over the lazy dog", bytes.fromhex("1337be")),
-    (b"C:\\Users\\Public\\Documents\\update.exe", b"AB12"),
+    (b"C:\\ProgramData\\Documents\\update.exe", b"AB12"),
     (wide("SeDebugPrivilege"), bytes.fromhex("1337c0de42")),
     (wide("cmd.exe /c whoami /all"), b"secretkey"),
 ])

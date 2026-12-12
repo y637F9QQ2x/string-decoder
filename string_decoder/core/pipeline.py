@@ -35,6 +35,7 @@ __all__ = (
     "MAX_STEPS",
     "MAX_DATA_BYTES",
     "REQUIRED",
+    "REMOVED_STEPS",
     "Transform",
     "ParamSpec",
     "StepSpec",
@@ -230,7 +231,7 @@ _SPECS: Tuple[StepSpec, ...] = (
     StepSpec("rc4", ciphers.rc4,
              (ParamSpec("key", "bytes", min_len=1, max_len=256, doc="1..256-byte key"),
               ParamSpec("drop", "int", 0, 0, ciphers.MAX_RC4_DROP, doc="keystream bytes to discard")),
-             "RC4 stream cipher (RFC 6229)", _inverse_to("rc4"), alignment=1),
+             "RC4 stream cipher", _inverse_to("rc4"), alignment=1),
     StepSpec("aes_ecb_decrypt", ciphers.aes_ecb_decrypt, (_AES_KEY,), "AES-ECB decryption",
              _inverse_to("aes_ecb_encrypt"), alignment=16),
     StepSpec("aes_ecb_encrypt", ciphers.aes_ecb_encrypt, (_AES_KEY,), "AES-ECB encryption",
@@ -326,8 +327,6 @@ _SPECS: Tuple[StepSpec, ...] = (
              _inverse_to("ascii85_decode", ("adobe",))),
     StepSpec("z85_decode", textcodecs.z85_decode, (), "Z85 decoding (ZeroMQ)", _inverse_to("z85_encode")),
     StepSpec("z85_encode", textcodecs.z85_encode, (), "Z85 encoding (ZeroMQ)", _inverse_to("z85_decode")),
-    StepSpec("base91_decode", textcodecs.base91_decode, (), "basE91 decoding", _inverse_to("base91_encode")),
-    StepSpec("base91_encode", textcodecs.base91_encode, (), "basE91 encoding", _inverse_to("base91_decode")),
     StepSpec("utf16_narrow", textcodecs.utf16_narrow,
              (_LITTLE, ParamSpec("strict", "bool", True, doc="reject non-zero high bytes")),
              "UTF-16 code units to bytes (keep the low bytes)", _inverse_to("utf16_widen", ("strict",))),
@@ -353,6 +352,13 @@ _SPECS: Tuple[StepSpec, ...] = (
 
 _REGISTRY: Mapping[str, StepSpec] = MappingProxyType({spec.name: spec for spec in _SPECS})
 
+#: Steps of earlier releases that were removed, and why (a recipe or profile naming one gets this explanation).
+REMOVED_STEPS: Mapping[str, str] = MappingProxyType({
+    name: "basE91 support was removed: its only definition is a reference implementation, which String Decoder "
+          "does not reproduce (see Limitations in the README)"
+    for name in ("base91_decode", "base91_encode")
+})
+
 
 def step_names() -> Tuple[str, ...]:
     """Names of all registered steps, in registry order."""
@@ -361,6 +367,8 @@ def step_names() -> Tuple[str, ...]:
 
 def step_spec(name: str) -> StepSpec:
     """The registry entry for ``name`` (raises :class:`ParseError` for unknown names)."""
+    if isinstance(name, str) and name in REMOVED_STEPS:
+        raise ParseError(f"step {name!r} is no longer available: {REMOVED_STEPS[name]}")
     if not isinstance(name, str) or name not in _REGISTRY:
         raise ParseError(f"unknown step {name!r}; known steps: {', '.join(_REGISTRY)}")
     return _REGISTRY[name]

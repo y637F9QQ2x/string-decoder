@@ -6,14 +6,17 @@ are validated before any work is done: invalid ones raise
 :class:`~.errors.ParseError`.  No function allocates more than a small
 constant factor of its input.
 
-References: RC4 key schedule and generator as in RFC 6229; AES as in FIPS-197
-(key sizes 128/192/256, ECB/CBC/CFB/OFB/CTR per NIST SP 800-38A, with a
-big- or little-endian CTR counter); ChaCha20 as in RFC 8439 (plus the original
-64-bit nonce layout, reduced-round variants and XChaCha20/HChaCha20 from
-draft-irtf-cfrg-xchacha); Salsa20, HSalsa20 and XSalsa20 as in Bernstein's
-specifications; TEA, XTEA and XXTEA (Corrected Block TEA) as in the
-Needham/Wheeler reference code, TEA/XTEA also in CBC mode; Base64/Base32 as in
-RFC 4648 with replaceable alphabets.
+Every algorithm is implemented here from its public description, with no
+code taken from other implementations: RC4 (the published ARCFOUR key
+schedule and generator); AES as specified in NIST FIPS-197 (key sizes
+128/192/256; ECB/CBC/CFB/OFB/CTR as in NIST SP 800-38A, with a big- or
+little-endian CTR counter); ChaCha20 as in RFC 8439 (plus the original 64-bit
+nonce layout, reduced-round variants and XChaCha20/HChaCha20 as described in
+draft-irtf-cfrg-xchacha); Salsa20, HSalsa20 and XSalsa20 as in D. J.
+Bernstein's specifications; TEA, XTEA and XXTEA (Corrected Block TEA) as
+D. Wheeler and R. Needham published them, TEA/XTEA also in CBC mode;
+Base64/Base32 as in RFC 4648 with replaceable alphabets (the standard
+alphabets through Python's ``binascii``/``base64``).
 """
 
 from __future__ import annotations
@@ -312,7 +315,7 @@ def slice_bytes(data: BytesLike, start: int = 0, end: Optional[int] = None) -> b
 # ---------------------------------------------------------------------------
 
 def rc4(data: BytesLike, key: BytesLike, drop: int = 0) -> bytes:
-    """RC4 (RFC 6229 key schedule and generator); ``drop`` discards that many keystream bytes first."""
+    """RC4 (the published ARCFOUR key schedule and generator); ``drop`` discards that many keystream bytes first."""
     data = as_bytes(data)
     key = _key(key, "key", max_len=256)
     drop = _int(drop, "drop", 0, MAX_RC4_DROP)

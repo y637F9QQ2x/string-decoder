@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import os
+import pathlib
 
 import pytest
 
 import binaryninja as bn
 from string_decoder import bn_adapter as A
+from string_decoder import plugin as P
 from string_decoder.core import ciphers as C
+from string_decoder.core import profiles as PR
 from string_decoder.core.errors import ParseError
 from string_decoder.core.extract import LAYOUTS, TERMINATORS
 from string_decoder.core.pipeline import step_names
-from string_decoder.core.profiles import DecoderProfile, load_profiles, save_profiles
+from string_decoder.core.profiles import DecoderProfile, dumps_profiles
+from string_decoder.plugin import load_profiles, save_profiles
 
 BASE = 0x1000
 RECIPE = "xor_single(0x55)"
@@ -55,20 +59,20 @@ def test_read_config_defaults(plugin_env):
 
 def test_read_config_validates_values(plugin_env):
     bn.Settings.values.update({
-        "stringDecoder.scoreThreshold": 2.0,
-        "stringDecoder.stringLayout": "bogus",
-        "stringDecoder.terminator": "eol",
-        "stringDecoder.bruteForceFamilies": ["xor_single", "rc4", "xor_single"],
-        "stringDecoder.maxLength": 0,
-        "stringDecoder.bruteForceTop": 1000,
-        "stringDecoder.defaultRecipe": "not",
+        "string_decoder.scoreThreshold": 2.0,
+        "string_decoder.stringLayout": "bogus",
+        "string_decoder.terminator": "eol",
+        "string_decoder.bruteForceFamilies": ["xor_single", "rc4", "xor_single"],
+        "string_decoder.maxLength": 0,
+        "string_decoder.bruteForceTop": 1000,
+        "string_decoder.defaultRecipe": "not",
     })
     config = plugin_env.read_config()
     assert config.threshold == 0.5 and config.layout == "cstring" and config.terminator == "auto"
     assert config.families == ("xor_single",) and config.max_length == 1 and config.top == 100
     assert config.default_recipe == "not"
     assert len(config.warnings) == 5
-    bn.Settings.values["stringDecoder.bruteForceFamilies"] = ["rc4"]
+    bn.Settings.values["string_decoder.bruteForceFamilies"] = ["rc4"]
     assert plugin_env.read_config().families == plugin_env.PLUGIN_DEFAULT_FAMILIES
 
 
@@ -155,7 +159,7 @@ def test_decode_at_rejects_bad_lengths(plugin_env):
 
 def test_decode_calls_end_to_end(plugin_env):
     bv, decryptor, caller = make_calls()
-    bn.Settings.values["stringDecoder.highlightCallSites"] = True
+    bn.Settings.values["string_decoder.highlightCallSites"] = True
     bn.UI_ENABLED = True
     bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "Length argument (-1 = none, use the layout)": 1})
     task = plugin_env.cmd_decode_calls(bv, decryptor)
@@ -263,8 +267,8 @@ def test_brute_force_uses_a_bounded_prefix_of_large_selections(plugin_env, monke
 
 def test_many_annotation_problems_are_summarised(plugin_env):
     bv = make_view()
-    bn.Settings.values["stringDecoder.patchBytes"] = True
-    bn.Settings.values["stringDecoder.onlyPlausible"] = False
+    bn.Settings.values["string_decoder.patchBytes"] = True
+    bn.Settings.values["string_decoder.onlyPlausible"] = False
     results = [A.decode_range(bv, BASE + index, 2, plugin_env.parse_recipe("hex_encode")) for index in range(25)]
     selection = plugin_env.Selection(plugin_env.parse_recipe("hex_encode"), 0.5, "hex_encode")
     task = plugin_env.DecoderTask("t", lambda task: None)
@@ -349,6 +353,113 @@ def test_corrupt_profile_file_is_never_overwritten(plugin_env):
     assert len(logged("error")) == 4
 
 
+def sample_profiles():
+    return [
+        DecoderProfile.from_recipe("xor 55", "xor_single(0x55)", 0.6, "single-byte XOR"),
+        DecoderProfile("rc4 then b64", ({"name": "base64_decode"}, {"name": "rc4", "key": "6b6579"})),
+        DecoderProfile.from_recipe("dsl é", 'dsl("for each byte b: b = b ^ 0x55; b = (b - i) & 0xFF")', 0.0),
+    ]
+
+
+def test_save_and_load_files(tmp_path):
+    path = tmp_path / "nested" / "dir" / "profiles.json"
+    profiles = sample_profiles()
+    save_profiles(str(path), profiles)
+    assert load_profiles(str(path)) == profiles
+    assert sorted(os.listdir(path.parent)) == ["profiles.json"]  # no temporary files left behind
+    with open(path, "rb") as handle:
+        assert handle.read() == dumps_profiles(profiles).encode("utf-8")
+    save_profiles(str(path), profiles[:1])
+    assert load_profiles(str(path)) == profiles[:1]
+    assert load_profiles(str(tmp_path / "missing.json")) == []
+    with pytest.raises(FileNotFoundError):
+        load_profiles(str(tmp_path / "missing.json"), missing_ok=False)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ParseError):
+        load_profiles(str(broken))
+
+
+def test_failed_save_keeps_the_old_file(tmp_path, monkeypatch):
+    path = tmp_path / "profiles.json"
+    save_profiles(str(path), sample_profiles()[:1])
+    original = path.read_bytes()
+
+    def failing_replace(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(P.os, "replace", failing_replace)
+    with pytest.raises(OSError):
+        save_profiles(str(path), sample_profiles())
+    assert path.read_bytes() == original
+    assert sorted(os.listdir(tmp_path)) == ["profiles.json"]
+
+    real_unlink = os.unlink
+    leftovers = []
+
+    def failing_unlink(target, missing_ok=False):
+        leftovers.append(str(target))
+        raise OSError("locked")
+
+    monkeypatch.setattr(pathlib.Path, "unlink", failing_unlink)  # the temporary file is removed through pathlib
+    with pytest.raises(OSError) as info:
+        save_profiles(str(path), sample_profiles())
+    assert "disk full" in str(info.value)  # the original error is raised, not the cleanup error
+    assert path.read_bytes() == original
+    assert leftovers  # the cleanup was attempted
+    for leftover in leftovers:
+        real_unlink(leftover)
+
+
+def test_only_the_own_temporary_file_is_ever_deleted(tmp_path):
+    """The single deletion helper removes the temporary file of a failed save and refuses every other path."""
+    from string_decoder import plugin as PL
+
+    directory = tmp_path / "profiles"
+    directory.mkdir()
+    own = directory / ".profiles-abc123.tmp"
+    own.write_text("partial", encoding="utf-8")
+    PL._remove_own_temporary_file(str(own), str(directory))
+    assert not own.exists()
+    PL._remove_own_temporary_file(str(own), str(directory))  # already gone: nothing happens
+    others = [directory / "profiles.json", directory / ".profiles-abc.json", directory / "notes.tmp",
+              tmp_path / ".profiles-elsewhere.tmp"]
+    for other in others:
+        other.write_text("keep", encoding="utf-8")
+        PL._remove_own_temporary_file(str(other), str(directory))
+        assert other.read_text(encoding="utf-8") == "keep", other
+    refused = [line for level, line, _ in bn.LOG if level == "warn" and line.startswith("not deleting")]
+    assert len(refused) == len(others)
+
+
+def test_the_package_deletes_files_only_through_the_allowlist_helper():
+    import ast
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    calls = []
+    for directory, _, files in os.walk(os.path.join(root, "string_decoder")):
+        for name in sorted(files):
+            if not name.endswith(".py"):
+                continue
+            with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
+            for function in [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]:
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Attribute) and node.attr in ("unlink", "remove", "rmdir", "rmtree"):
+                        if node.attr == "unlink" or (isinstance(node.value, ast.Name)
+                                                     and node.value.id in ("os", "shutil", "pathlib")):
+                            calls.append((name, function.name, node.attr))
+    assert calls == [("plugin.py", "_remove_own_temporary_file", "unlink")]
+
+
+def test_oversized_file_is_rejected(tmp_path, monkeypatch):
+    path = tmp_path / "big.json"
+    path.write_bytes(b" " * 100)
+    monkeypatch.setattr(PR, "MAX_FILE_BYTES", 50)
+    with pytest.raises(ParseError):
+        load_profiles(str(path))
+
+
 def test_import_and_export_profiles(plugin_env, tmp_path):
     bv = make_view()
     source = tmp_path / "incoming.json"
@@ -384,7 +495,8 @@ def test_list_steps_and_clear(plugin_env):
     assert "delta=0x9e3779b9" in markdown and "rounds=32" in markdown and "end=none" in markdown
     bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": RECIPE, "Length argument (-1 = none, use the layout)": 1})
     plugin_env.cmd_decode_calls(bv, decryptor)
-    assert plugin_env.cmd_clear(bv) == 4  # two data comments and two call-site comments
+    task = plugin_env.cmd_clear(bv)  # the removal runs in a background task
+    assert task.outcome == 4 and task.title == "clear annotations"  # two data comments and two call-site comments
     assert bv.comments == {} and caller.comments == {}
 
 

@@ -78,6 +78,13 @@ def _limit(entries: list) -> None:
         raise ParseError(f"a table may have at most {MAX_ENTRIES} entries")
 
 
+def _count(count: int) -> int:
+    """``count`` whole entries, checked against :data:`MAX_ENTRIES` before any of them is read."""
+    if count > MAX_ENTRIES:
+        raise ParseError(f"a table may have at most {MAX_ENTRIES} entries, got {count}")
+    return count
+
+
 def split_terminated(buffer: bytes, width: int = 1, *, keep_empty: bool = False) -> List[Tuple[int, bytes]]:
     """``(offset, bytes)`` of every string in a blob of NUL-terminated (``width`` 1) or UTF-16 (``width`` 2) strings.
 
@@ -105,9 +112,8 @@ def split_stride(buffer: bytes, stride: int) -> List[Tuple[int, bytes]]:
     """``(offset, bytes)`` of every whole ``stride``-byte record (a partial last record is dropped)."""
     buffer = as_bytes(buffer, "buffer")
     stride = _int(stride, "stride", 1, 1 << 20)
-    entries = [(offset, buffer[offset:offset + stride]) for offset in range(0, len(buffer) - stride + 1, stride)]
-    _limit(entries)
-    return entries
+    count = _count(len(buffer) // stride)
+    return [(index * stride, buffer[index * stride:(index + 1) * stride]) for index in range(count)]
 
 
 def split_blob(buffer: bytes, kind: str, stride: int = 0) -> List[Tuple[int, bytes]]:
@@ -126,10 +132,9 @@ def parse_pointers(buffer: bytes, size: int, endian: str = "little") -> List[int
     buffer = as_bytes(buffer, "buffer")
     size = _size(size, "pointer size")
     endian = _endian(endian)
+    count = _count(len(buffer) // size)
     reader = ByteReader(buffer)
-    values = [reader.uint(size, endian) for _ in range(len(buffer) // size)]
-    _limit(values)
-    return values
+    return [reader.uint(size, endian) for _ in range(count)]
 
 
 def parse_pairs(buffer: bytes, first: int, second: int, endian: str = "little") -> List[Tuple[int, int]]:
@@ -138,11 +143,9 @@ def parse_pairs(buffer: bytes, first: int, second: int, endian: str = "little") 
     first = _size(first, "first field size")
     second = _size(second, "second field size")
     endian = _endian(endian)
+    count = _count(len(buffer) // (first + second))
     reader = ByteReader(buffer)
-    pairs = [(reader.uint(first, endian), reader.uint(second, endian))
-             for _ in range(len(buffer) // (first + second))]
-    _limit(pairs)
-    return pairs
+    return [(reader.uint(first, endian), reader.uint(second, endian)) for _ in range(count)]
 
 
 def entry_size(kind: str, pointer_size: int = 8, length_size: int = 4, stride: int = 0) -> int:

@@ -61,7 +61,7 @@ def test_entry_point_registers_under_a_random_package_name():
         assert len(registered) == 20
         assert {"view", "address", "range", "function"} == {command.kind for command in registered}
         assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
-        assert bn.Settings.groups == {"stringDecoder": "String Decoder"}
+        assert bn.Settings.groups == {"string_decoder": "String Decoder"}
         assert bn.Settings.rejected == []
 
         # a second call is a no-op
@@ -114,7 +114,75 @@ def test_registered_actions_never_raise():
         broken.undoable_transaction = lambda: None  # type: ignore[assignment]  # makes "clear" fail inside
         clear = [command for command in bn.PluginCommand.registered
                  if command.name.endswith("Clear decoder annotations...")]
-        assert clear[0].action(broken) is None
+        task = clear[0].action(broken)  # the removal runs in a background task, which reports the failure
+        assert task.outcome is None and task.error
+        assert any("clear annotations failed" in line for level, line, _ in bn.LOG if level == "error")
+    finally:
+        _unload(name)
+
+
+def test_a_second_registration_of_the_settings_is_not_a_problem(monkeypatch):
+    from string_decoder import plugin
+
+    plugin._register_settings()
+    assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
+    bn.LOG.clear()
+    plugin._register_settings()  # Binary Ninja refuses the duplicates (returns False) without raising
+    assert not [line for level, line, _ in bn.LOG if level == "warn"]
+    bad = ("string_decoder.broken", {"title": "Broken", "type": "nonsense", "description": "x"})
+    monkeypatch.setattr(plugin, "SETTINGS", plugin.SETTINGS + (bad,))
+    plugin._register_settings()  # a key that is genuinely rejected is still reported
+    assert [line for level, line, _ in bn.LOG if level == "warn"] == ["could not register setting string_decoder.broken"]
+
+
+def test_settings_use_the_package_name_and_keep_the_values_of_earlier_releases():
+    """Earlier releases used the group ``stringDecoder``; values saved under those keys must survive the rename."""
+    from string_decoder import plugin
+
+    assert plugin.GROUP == "string_decoder" and plugin.LEGACY_GROUP == "stringDecoder"
+    names = set()
+    for key, properties in plugin.SETTINGS:
+        group, name = key.split(".", 1)
+        assert group == "string_decoder" and name and "." not in name, key
+        assert properties["aliases"] == [f"stringDecoder.{name}"], key
+        names.add(name)
+    assert len(names) == len(plugin.SETTINGS) == 18
+    # what a settings file written by an earlier release holds
+    bn.Settings.values.update({
+        "stringDecoder.scoreThreshold": 0.75,
+        "stringDecoder.addTags": False,
+        "stringDecoder.inlineStrings": False,
+        "stringDecoder.bruteForceFamilies": ["xor_single", "xor_multi"],
+        "stringDecoder.maxLength": 300,
+        # a value already saved under the new key wins over a stale one under the old key
+        "stringDecoder.commentLength": 64,
+        "string_decoder.commentLength": 80,
+    })
+    plugin._register_settings()
+    assert bn.Settings.rejected == [] and bn.Settings.groups == {"string_decoder": "String Decoder"}
+    config = plugin.read_config()
+    assert config.threshold == 0.75 and config.tags is False and config.inline_strings is False
+    assert config.families == ("xor_single", "xor_multi") and config.max_length == 300
+    assert config.comment_length == 80 and config.warnings == ()
+    assert plugin._inline_strings_enabled() is False  # read before the string recognizer is registered
+    settings = bn.Settings()
+    assert settings.contains("stringDecoder.scoreThreshold")  # the old name still resolves to the setting
+    assert settings.get_double("stringDecoder.scoreThreshold") == 0.75
+    assert not [key for key in bn.Settings.values if key.startswith("stringDecoder.") and key != "stringDecoder.commentLength"]
+    # registering again is a no-op that keeps the values and logs nothing
+    bn.LOG.clear()
+    plugin._register_settings()
+    assert plugin.read_config() == config and not bn.LOG
+
+
+def test_settings_of_earlier_releases_are_read_by_a_fresh_registration():
+    name = "bnplugin_" + uuid.uuid4().hex[:12]
+    bn.Settings.values["stringDecoder.patchBytes"] = True
+    try:
+        _load_entry(name)
+        plugin = sys.modules[f"{name}.{PACKAGE_DIR}.plugin"]
+        assert plugin.read_config().patch is True
+        assert bn.Settings.values == {"string_decoder.patchBytes": True}
     finally:
         _unload(name)
 

@@ -11,12 +11,14 @@ and 1 (higher means "looks like a real string"):
 * :func:`~.textmodel.language_score` - how typical the character transitions
   are (a bigram model of decoded strings), together with the English
   letter-pair and letter-frequency fit of :func:`english_bigram_score` and
-  :func:`english_letter_score`;
+  :func:`english_letter_score` (statistics computed from the module's own
+  English sample text, :data:`~.textmodel.PROSE`);
 * Chinese, Japanese and Korean text: the share of common characters (the
   first-level Hanzi of GB 2312, the first-level Kanji of JIS X 0208, the
   frequent characters of Big5, the Hangul syllables of KS X 1001 and all
-  Kana); letters of another non-Latin script get a fixed share of the
-  language credit;
+  Kana, enumerated at import time with Python's own codecs - no character
+  list is stored); letters of another non-Latin script get a fixed share of
+  the language credit;
 * :func:`entropy` - Shannon entropy in bits per byte; long strings with
   random-looking byte distributions are penalised.
 
@@ -47,7 +49,7 @@ from types import MappingProxyType
 from typing import Optional, Tuple, Union
 
 from .ciphers import as_bytes
-from .textmodel import language_score, word_letters
+from .textmodel import PROSE, language_score, word_letters
 
 __all__ = (
     "DEFAULT_THRESHOLD",
@@ -76,22 +78,46 @@ DEFAULT_THRESHOLD = 0.5
 #: Only this many leading bytes are analysed (scores and UTF-16 detection of longer data use the prefix).
 MAX_SCORED_BYTES = 1 << 16
 
-#: The 50 most frequent letter bigrams of English (Norvig, "English Letter
-#: Frequency Counts: Mayzner Revisited", Google Books n-gram counts).
-ENGLISH_BIGRAMS = frozenset(
-    "th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se "
-    "ha as ou io le ve co me de hi ri ro ic ne ea ra ce li ch ll be ma si om ur".split()
-)
-#: Share of all English letter bigrams that are in :data:`ENGLISH_BIGRAMS`
-#: (the sum of their published frequencies, 55.6%).
-ENGLISH_BIGRAM_SHARE = 0.556
+_ALPHABET = "abcdefghijklmnopqrstuvwxyz"
+_COMMON_PAIRS = 50
 
-#: Relative frequency (percent) of letters in English text (Lewand, "Cryptological Mathematics").
-ENGLISH_LETTER_FREQUENCIES = MappingProxyType({
-    "a": 8.167, "b": 1.492, "c": 2.782, "d": 4.253, "e": 12.702, "f": 2.228, "g": 2.015, "h": 6.094, "i": 6.966,
-    "j": 0.153, "k": 0.772, "l": 4.025, "m": 2.406, "n": 6.749, "o": 7.507, "p": 1.929, "q": 0.095, "r": 5.987,
-    "s": 6.327, "t": 9.056, "u": 2.758, "v": 0.978, "w": 2.360, "x": 0.150, "y": 1.974, "z": 0.074,
-})
+
+def _letter_statistics() -> Tuple["MappingProxyType[str, float]", frozenset, float]:
+    """Letter frequencies (percent), the most frequent letter pairs and their share, all from ``PROSE``.
+
+    Only ASCII letters count (case-folded); a pair is two adjacent letters.
+    Every letter gets half a count more, so a letter the sample lacks is rare
+    rather than impossible.  Pairs with the same count are taken in
+    alphabetical order.
+    """
+    letters: Counter = Counter()
+    pairs: Counter = Counter()
+    for line in PROSE.split("\n"):
+        previous = ""
+        for char in line.lower():
+            if "a" <= char <= "z":
+                letters[char] += 1
+                if previous:
+                    pairs[previous + char] += 1
+                previous = char
+            else:
+                previous = ""
+    total = sum(letters.values()) + 0.5 * len(_ALPHABET)
+    frequencies = MappingProxyType({
+        letter: round(100.0 * (letters[letter] + 0.5) / total, 3) for letter in _ALPHABET
+    })
+    ranked = sorted(pairs.items(), key=lambda item: (-item[1], item[0]))[:_COMMON_PAIRS]
+    share = round(sum(count for _, count in ranked) / sum(pairs.values()), 3)
+    return frequencies, frozenset(pair for pair, _ in ranked), share
+
+
+_FREQUENCIES, _PAIRS, _PAIR_SHARE = _letter_statistics()
+#: The 50 most frequent letter pairs (bigrams) of the English sample text :data:`~.textmodel.PROSE`.
+ENGLISH_BIGRAMS = _PAIRS
+#: Share of all letter pairs of that sample that are in :data:`ENGLISH_BIGRAMS`.
+ENGLISH_BIGRAM_SHARE = _PAIR_SHARE
+#: Relative frequency (percent) of the letters in the English sample text :data:`~.textmodel.PROSE`.
+ENGLISH_LETTER_FREQUENCIES = _FREQUENCIES
 _LETTER_TOTAL = sum(ENGLISH_LETTER_FREQUENCIES.values())
 _LETTER_LOG = MappingProxyType({
     letter: math.log(value / _LETTER_TOTAL) for letter, value in ENGLISH_LETTER_FREQUENCIES.items()

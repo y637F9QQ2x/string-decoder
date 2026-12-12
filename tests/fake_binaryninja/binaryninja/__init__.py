@@ -47,7 +47,7 @@ def log_error(text: Any, logger: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# enums (values copied from binaryninja/enums.py)
+# enums (names and values as in the public Binary Ninja Python API, binaryninja/enums.py)
 # ---------------------------------------------------------------------------
 
 
@@ -227,11 +227,20 @@ _SCOPES = {"SettingsDefaultScope", "SettingsUserScope", "SettingsProjectScope", 
 
 
 class Settings:
-    """Dictionary-backed settings that validate registrations like the core schema does."""
+    """Dictionary-backed settings that validate registrations like the core schema does.
+
+    ``values`` stands for the stored user settings, keyed as they were saved.
+    Deprecated keys listed under a setting's ``aliases`` behave as in Binary
+    Ninja 6.0 (checked against 6.0.10905 with a settings file that used the old
+    keys): a value saved under an alias becomes the value of the new key when
+    the setting is registered, and ``contains``/``get_*``/``set_*`` accept the
+    alias as another name of the new key.
+    """
 
     groups: Dict[str, str] = {}
     schema: Dict[str, Dict[str, Any]] = {}
     values: Dict[str, Any] = {}
+    aliases: Dict[str, str] = {}
     rejected: List[Tuple[str, str]] = []
 
     def __init__(self, instance_id: Optional[str] = None, handle: Any = None) -> None:
@@ -246,6 +255,8 @@ class Settings:
         return True
 
     def register_setting(self, key: str, properties: str) -> bool:
+        if key in Settings.schema:
+            return False  # like Binary Ninja 6.0: a duplicate registration is refused without an exception
         try:
             props = json.loads(properties)
         except ValueError:
@@ -256,6 +267,11 @@ class Settings:
             Settings.rejected.append((key, problem))
             return False
         Settings.schema[key] = props
+        for alias in props.get("aliases", []):
+            Settings.aliases[alias] = key
+            if alias in Settings.values:
+                stored = Settings.values.pop(alias)
+                Settings.values.setdefault(key, stored)
         return True
 
     @staticmethod
@@ -294,14 +310,24 @@ class Settings:
         for scope in props.get("ignore", []):
             if scope not in _SCOPES:
                 return f"bad ignore scope {scope}"
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and "." in alias for alias in aliases):
+            return "aliases must be a list of setting keys"
+        if any(alias == key or alias in Settings.schema for alias in aliases):
+            return "an alias must not be a registered key"
         if props.get("hidden") and "ignore" not in props:
             return "hidden requires ignore"
         return None
 
+    @staticmethod
+    def _resolve(key: str) -> str:
+        return Settings.aliases.get(key, key)
+
     def contains(self, key: str) -> bool:
-        return key in Settings.schema
+        return self._resolve(key) in Settings.schema
 
     def _get(self, key: str) -> Any:
+        key = self._resolve(key)
         if key in Settings.values:
             return Settings.values[key]
         if key in Settings.schema:
@@ -329,6 +355,7 @@ class Settings:
         return json.dumps(self._get(key))
 
     def _set(self, key: str, value: Any) -> bool:
+        key = self._resolve(key)
         if key not in Settings.schema:
             return False
         Settings.values[key] = value
@@ -359,6 +386,7 @@ class Settings:
         cls.groups = {}
         cls.schema = {}
         cls.values = {}
+        cls.aliases = {}
         cls.rejected = []
 
 
@@ -1020,6 +1048,26 @@ class Function:
 # ---------------------------------------------------------------------------
 
 
+def _metadata_value(value: Any) -> Any:
+    """What BN's ``Metadata(value)`` keeps of ``value`` (``store_metadata`` always wraps the value in one).
+
+    Like ``binaryninja.metadata.Metadata.__init__``, anything but int, bool,
+    str, bytes, float, list, tuple and dict (``None`` included) raises
+    ``ValueError``; integers are stored as unsigned 64-bit values, so negative
+    numbers come back as large positive ones.
+    """
+    if isinstance(value, (bool, str, bytes, float)):
+        return value
+    if isinstance(value, int):
+        return value & ((1 << 64) - 1)
+    if isinstance(value, (list, tuple)):
+        return [_metadata_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _metadata_value(item) for key, item in value.items()}
+    raise ValueError(f"{type(value)} is not one of the types Metadata can hold: int, bool, str, bytes, float, "
+                     "list, tuple, dict")
+
+
 class BinaryView:
     """``bytearray``-backed view (the spec's FakeBinaryView).
 
@@ -1231,8 +1279,7 @@ class BinaryView:
             self.comments.pop(addr, None)
 
     def store_metadata(self, key: str, md: Any, isAuto: bool = False) -> None:
-        json.dumps(md)  # BN metadata only holds JSON-like values
-        self.metadata[key] = copy.deepcopy(md)
+        self.metadata[key] = _metadata_value(md)
 
     def query_metadata(self, key: str) -> Any:
         if key not in self.metadata:
