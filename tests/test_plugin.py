@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import bz2
 import os
 import pathlib
 
@@ -14,6 +16,7 @@ from string_decoder.core.errors import ParseError
 from string_decoder.core.extract import LAYOUTS, TERMINATORS
 from string_decoder.core.pipeline import step_names
 from string_decoder.core.profiles import DecoderProfile, dumps_profiles
+from string_decoder.core.table import TABLE_KINDS
 from string_decoder.plugin import load_profiles, save_profiles
 
 BASE = 0x1000
@@ -534,3 +537,71 @@ def test_validity_callbacks(plugin_env):
     assert not plugin_env._valid_range(None, 1, 2)
     assert plugin_env._valid_function(bv, object()) and not plugin_env._valid_function(bv, None)
     assert plugin_env._text(None) == "" and plugin_env._text(b"\xff") == "�" and plugin_env._text(5) == "5"
+
+
+# ---------------------------------------------------------------------------
+# the decoded output one run keeps
+# ---------------------------------------------------------------------------
+
+MIB = 1 << 20
+BOMB_RECIPE = "base64_decode | bz2_decompress"
+
+
+def bomb_calls(decryptors: int, sites: int):
+    """A string that BOMB_RECIPE decodes to 1 MiB, passed by ``sites`` calls of each of ``decryptors`` functions."""
+    data = bytearray(0x200)
+    string = base64.b64encode(bz2.compress(b"A" * MIB)) + b"\x00"
+    data[:len(string)] = string
+    bv = bn.BinaryView(bytes(data), start=BASE)
+    caller = bv.add_function(0x3000, "main", 0x400)
+    functions = []
+    for number in range(decryptors):
+        functions.append(bv.add_function(0x2000 + 0x100 * number, f"decrypt{number}"))
+        for site in range(sites):
+            bv.add_call(caller, 0x3010 + 0x100 * number + 0x10 * site, functions[-1].start, [BASE])
+    return bv, functions
+
+
+def test_rerun_bindings_share_one_output_limit(plugin_env, monkeypatch):
+    monkeypatch.setattr(A, "MAX_RUN_OUTPUT_BYTES", 7 * MIB)  # three results of 2 MiB each fit
+    bv, functions = bomb_calls(2, 3)
+    binding = {"label": BOMB_RECIPE, "pipeline": plugin_env.parse_recipe(BOMB_RECIPE).config, "threshold": 0.5,
+               "terminator": "none", "options": {"pointer_index": 0, "length_index": None},
+               "source": {"layout": "cstring", "length": None, "max_length": 4096}}
+    for function in functions:
+        A.store_binding(bv, function.start, binding)
+    bn.UI_ENABLED = True
+    task = plugin_env.cmd_rerun_bindings(bv)
+    errors = [item.outcome.error for item in task.outcome]
+    # one limit for both decryptors: separate ones would have kept all six results
+    assert errors[:3] == [None] * 3 and all(item.outcome.output == b"A" * MIB for item in task.outcome[:3])
+    assert errors[3] == "not kept: the decoded output of one run is limited to 7 MiB"
+    assert errors[4:] == ["not decoded: this run reached the decoded-output limit of 7 MiB"] * 2
+    assert sum(A._retained_size(item.outcome) for item in task.outcome) <= 7 * MIB
+    assert len([line for line in logged("warn") if "reached the limit of 7 MiB" in line]) == 1
+    assert "The decoded output of this run reached the limit of 7 MiB" in bv.reports[-1][1]
+
+
+def test_decode_commands_report_the_output_limit(plugin_env, monkeypatch):
+    monkeypatch.setattr(A, "MAX_RUN_OUTPUT_BYTES", 3 * MIB)  # one result of 2 MiB fits
+    bv, (decryptor,) = bomb_calls(1, 3)
+    bv.write(BASE + 0x100, BASE.to_bytes(4, "little") * 3)  # a table of three pointers to the string
+    getter = bv.add_function(0x2800, "get_string")
+    for index in range(3):
+        bv.add_call(bv.get_function_at(0x3000), 0x3800 + 0x10 * index, getter.start, [index])
+    note = "The decoded output of this run reached the limit of 3 MiB"
+    prompt = "Recipe (ignored when a profile is chosen)"
+    bn.UI_ENABLED = True
+    bn.queue_response("form", {prompt: BOMB_RECIPE})
+    calls = plugin_env.cmd_decode_calls(bv, decryptor)
+    assert [item.outcome.ok for item in calls.outcome] == [True, False, False] and note in bv.reports[-1][1]
+    assert decryptor.start in A.load_bindings(bv)  # the run finished: its decryptor is bound
+    bn.queue_response("form", {prompt: BOMB_RECIPE, "Table address": f"0x{BASE + 0x100:x}"})
+    lookups = plugin_env.cmd_decode_table_calls(bv, getter)
+    assert [item.outcome.ok for item in lookups.outcome] == [True, False, False] and note in bv.reports[-1][1]
+    bn.queue_response("form", {prompt: BOMB_RECIPE, "Table layout": TABLE_KINDS.index("pointers")})
+    table = plugin_env.cmd_decode_selection_table(bv, BASE + 0x100, 12)
+    assert [item.outcome.ok for item in table.outcome] == [True, False, False] and note in bv.reports[-1][1]
+    bn.queue_response("form", {prompt: "xor_single(0x55)", "Table layout": TABLE_KINDS.index("pointers")})
+    plugin_env.cmd_decode_selection_table(bv, BASE + 0x100, 12)
+    assert note not in bv.reports[-1][1]  # small results: no note

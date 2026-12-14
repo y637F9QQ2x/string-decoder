@@ -46,6 +46,7 @@ __all__ = [
     "STATE_VERSION",
     "MAX_READ_BYTES",
     "MAX_CALL_SITES",
+    "MAX_RUN_OUTPUT_BYTES",
     "StringSource",
     "CallOptions",
     "TableSpec",
@@ -113,6 +114,11 @@ MAX_DECODED_TEXT = 4096
 MAX_CACHED_VIEWS = 8
 MAX_REANALYZE = 2000
 MAX_TABLE_BLOB = 1 << 20
+#: Encoded bytes, decoded bytes and text that one run (call sites, table lookups, a table selection, the
+#: re-run of bound decoders) keeps over all its results; later strings are reported as not decoded.
+MAX_RUN_OUTPUT_BYTES = 256 * 1024 * 1024
+#: Decoded table blobs a run of table lookups keeps (one per resolved placeholder key; older ones are decoded again).
+MAX_CACHED_BLOBS = 8
 MAX_WRAPPER_DEPTH = 2
 MAX_THUNK_DEPTH = 4
 MAX_STACK_BYTES = 4096
@@ -196,6 +202,63 @@ class Decoded:
 
 def _failed(address: Optional[int], message: str, source: bytes = b"") -> DecodeOutcome:
     return DecodeOutcome(address, source, b"", 0.0, False, "", "binary", message)
+
+
+def _size_text(size: int) -> str:
+    return f"{size >> 20} MiB" if size and size % (1 << 20) == 0 else f"{size} bytes"
+
+
+def _retained_size(outcome: DecodeOutcome) -> int:
+    """The encoded bytes, decoded bytes and text that ``outcome`` holds (``output`` once when it is ``full_output``)."""
+    output = 0 if outcome.output is outcome.full_output else len(outcome.output)
+    return len(outcome.source) + len(outcome.full_output) + output + len(outcome.text)
+
+
+class _OutputBudget:
+    """What one run keeps over all its results: at most :data:`MAX_RUN_OUTPUT_BYTES` (read when it is created).
+
+    Every outcome a run keeps passes through :meth:`keep`, which charges it
+    once (an outcome shared by several sites, such as an entry of a decoded
+    table blob, is charged the first time only).  The outcome that would go
+    over the limit is replaced by a failed one that holds no data, and the
+    budget is then ``exhausted``: the run stops decoding and gives every
+    remaining site or entry :meth:`skipped`.  One budget may span several
+    runs, as when bound decoders are re-run.
+    """
+
+    def __init__(self) -> None:
+        self.limit = MAX_RUN_OUTPUT_BYTES
+        self.used = 0
+        self.exhausted = False
+        # by id(); holding the outcome keeps its id from being reused by a later one
+        self._kept: Dict[int, DecodeOutcome] = {}
+
+    def keep(self, outcome: DecodeOutcome) -> DecodeOutcome:
+        """``outcome`` when it fits in the budget (charged once), otherwise a failed outcome without data."""
+        if id(outcome) in self._kept:
+            return outcome
+        size = _retained_size(outcome)
+        if self.used + size > self.limit:
+            if not self.exhausted:
+                self.exhausted = True
+                log("warn", f"the decoded output of this run reached the limit of {_size_text(self.limit)}; "
+                            "the remaining strings were not decoded")
+            return _failed(outcome.address,
+                           f"not kept: the decoded output of one run is limited to {_size_text(self.limit)}")
+        self.used += size
+        self._kept[id(outcome)] = outcome
+        return outcome
+
+    def skipped(self, address: Optional[int] = None) -> DecodeOutcome:
+        """The failed outcome of a string left undecoded because the budget is exhausted."""
+        return _failed(address, f"not decoded: this run reached the decoded-output limit of {_size_text(self.limit)}")
+
+    def note(self) -> Optional[str]:
+        """A report note when the budget ran out, otherwise None."""
+        if not self.exhausted:
+            return None
+        return (f"The decoded output of this run reached the limit of {_size_text(self.limit)}; the string that "
+                "went over it and all later ones were not decoded.")
 
 
 def read_bytes(bv: Any, address: int, length: int) -> bytes:
@@ -356,13 +419,19 @@ def _stopped(number: int, total: int, progress: Optional[Progress], should_cance
 
 def _entry_strings(bv: Any, spec: TableSpec, buffer: bytes, origin: int, source: StringSource, pipeline: Any,
                    threshold: float, terminator: str, *, progress: Optional[Progress] = None,
-                   should_cancel: Optional[ShouldCancel] = None) -> List[Decoded]:
+                   should_cancel: Optional[ShouldCancel] = None,
+                   budget: Optional[_OutputBudget] = None) -> List[Decoded]:
     """Decode every entry of a table whose bytes are ``buffer`` (read from ``origin``).
 
     ``should_cancel`` is polled before every entry; when it returns True the
-    entries decoded so far are returned.
+    entries decoded so far are returned.  The entries share ``budget`` (a new
+    one when None): once it is exhausted the remaining entries are not decoded.
+    A blob decoded as a whole needs no budget, as its output is at most the
+    blob (the recipe must be byte-wise).
     """
     results: List[Decoded] = []
+    if budget is None:
+        budget = _OutputBudget()
     if spec.kind in DECODED_SPLIT_KINDS:
         entries = _decoded_entries(buffer, spec.kind, pipeline, threshold, origin, keep_empty=False,
                                    progress=progress, should_cancel=should_cancel)
@@ -373,8 +442,11 @@ def _entry_strings(bv: Any, spec: TableSpec, buffer: bytes, origin: int, source:
         for number, (offset, data) in enumerate(pieces):
             if _stopped(number, len(pieces), progress, should_cancel):
                 return results
+            if budget.exhausted:
+                results.append(Decoded(budget.skipped(origin + offset), origin + offset))
+                continue
             outcome = decode_bytes(pipeline, data, threshold=threshold, terminator=cut, address=origin + offset)
-            results.append(Decoded(outcome, origin + offset))
+            results.append(Decoded(budget.keep(outcome), origin + offset))
         return results
     pointer_size = _pointer_size(bv)
     size = entry_size(spec.kind, pointer_size, spec.length_size)
@@ -384,8 +456,13 @@ def _entry_strings(bv: Any, spec: TableSpec, buffer: bytes, origin: int, source:
     for number in range(count):
         if _stopped(number, count, progress, should_cancel):
             return results
+        if budget.exhausted:
+            results.append(Decoded(budget.skipped()))
+            continue
         offset = number * size
-        results.append(_record_string(bv, spec, buffer[offset:offset + size], source, pipeline, threshold, terminator))
+        decoded = _record_string(bv, spec, buffer[offset:offset + size], source, pipeline, threshold, terminator)
+        kept = budget.keep(decoded.outcome)
+        results.append(decoded if kept is decoded.outcome else replace(decoded, outcome=kept))
     return results
 
 
@@ -431,12 +508,14 @@ def decode_selection_table(bv: Any, start: int, length: int, pipeline: Transform
                            stride: int = 0, length_size: int = 4, source: StringSource = StringSource(),
                            threshold: float = DEFAULT_THRESHOLD, terminator: str = "auto",
                            progress: Optional[Progress] = None,
-                           should_cancel: Optional[ShouldCancel] = None) -> List[Decoded]:
+                           should_cancel: Optional[ShouldCancel] = None,
+                           budget: Optional[_OutputBudget] = None) -> List[Decoded]:
     """Decode every string in a selected table: a NUL/UTF-16-separated blob, records or a pointer array.
 
     At most :data:`MAX_TABLE_BLOB` bytes are read.  ``should_cancel`` is polled
     before every entry; when it returns True the entries decoded so far are
-    returned.
+    returned.  The entries keep at most :data:`MAX_RUN_OUTPUT_BYTES` in all
+    (``budget``, a new one when None).
     """
     data = read_bytes(bv, start, min(length, MAX_TABLE_BLOB))
     if len(data) < min(length, MAX_TABLE_BLOB):
@@ -445,7 +524,7 @@ def decode_selection_table(bv: Any, start: int, length: int, pipeline: Transform
         bound = _bind(bv, pipeline)
         spec = TableSpec(start, spec_kind, stride, length_size)
         return _entry_strings(bv, spec, data, start, source, bound, threshold, terminator, progress=progress,
-                              should_cancel=should_cancel)
+                              should_cancel=should_cancel, budget=budget)
     except DecoderError as exc:
         return [Decoded(_failed(start, str(exc)), start)]
 
@@ -922,7 +1001,8 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
                       length_index: Optional[int] = None, source: StringSource = StringSource(),
                       threshold: float = DEFAULT_THRESHOLD, terminator: str = "none",
                       progress: Optional[Progress] = None, should_cancel: Optional[ShouldCancel] = None,
-                      options: Optional[CallOptions] = None, recipe: str = "") -> Tuple[List[Decoded], bool]:
+                      options: Optional[CallOptions] = None, recipe: str = "",
+                      budget: Optional[_OutputBudget] = None) -> Tuple[List[Decoded], bool]:
     """Decode the string passed to every call of ``func``.
 
     The pointer comes from argument ``pointer_index``; the length from
@@ -930,10 +1010,15 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
     string is located with ``source``.  ``options`` (which overrides the two
     index arguments) adds length units, indirection and the following of
     thunks and wrappers.  ``$argN`` and ``@...`` placeholders in the pipeline
-    are resolved per call.  Returns ``(results, cancelled)``.
+    are resolved per call.  The results keep at most
+    :data:`MAX_RUN_OUTPUT_BYTES` in all (``budget``, a new one when None);
+    once it is exhausted the remaining sites get a failed result without
+    being decoded.  Returns ``(results, cancelled)``.
     """
     if options is None:
         options = CallOptions(pointer_index, length_index)
+    if budget is None:
+        budget = _OutputBudget()
     mask = _address_mask(bv)
     sites = call_sites(bv, func, options.follow_thunks)
     if options.follow_wrappers:
@@ -948,6 +1033,9 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
             return results, True
         if progress is not None and number % PROGRESS_EVERY == 0:
             progress(number, len(sites))
+        if budget.exhausted:
+            results.append(_site_result(budget.skipped(), None, site, recipe))
+            continue
         address, stack, site_source, error = _resolve_string(bv, site, options, source, mask)
         if error is not None:
             results.append(_site_result(_failed(address, error), address, site, recipe))
@@ -961,15 +1049,16 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
             try:
                 found = _extract(stack, site_source)
             except ParseError as exc:
-                results.append(_site_result(_failed(None, f"stack string: {exc}", stack), None, site, recipe))
+                results.append(_site_result(budget.keep(_failed(None, f"stack string: {exc}", stack)), None, site,
+                                            recipe))
                 continue
             outcome = decode_bytes(bound, found.data, threshold=threshold,
                                    terminator=effective_terminator(terminator, site_source.layout),
                                    warnings=("encoded bytes were rebuilt from stores to the stack",))
-            results.append(_site_result(outcome, None, site, recipe))
+            results.append(_site_result(budget.keep(outcome), None, site, recipe))
             continue
         decoded = decode_at(bv, address, bound, site_source, threshold=threshold, terminator=terminator)
-        results.append(_site_result(decoded.outcome, decoded.data_address, site, recipe))
+        results.append(_site_result(budget.keep(decoded.outcome), decoded.data_address, site, recipe))
     if progress is not None:
         progress(len(sites), len(sites))
     return results, False
@@ -979,21 +1068,34 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
                        source: StringSource = StringSource(), threshold: float = DEFAULT_THRESHOLD,
                        terminator: str = "none", progress: Optional[Progress] = None,
                        should_cancel: Optional[ShouldCancel] = None, recipe: str = "",
-                       follow_thunks: bool = True) -> Tuple[List[Decoded], bool]:
-    """Decode index-based decryptor calls such as ``get_string(17)``: argument ``index_index`` selects the entry."""
+                       follow_thunks: bool = True,
+                       budget: Optional[_OutputBudget] = None) -> Tuple[List[Decoded], bool]:
+    """Decode index-based decryptor calls such as ``get_string(17)``: argument ``index_index`` selects the entry.
+
+    The results keep at most :data:`MAX_RUN_OUTPUT_BYTES` in all (``budget``,
+    a new one when None); once it is exhausted the remaining sites get a
+    failed result without being decoded.
+    """
+    if budget is None:
+        budget = _OutputBudget()
     mask = _address_mask(bv)
     sites = call_sites(bv, func, follow_thunks)
     results: List[Decoded] = []
     blob: Optional[List[Tuple[int, bytes]]] = None
     # a table decoded as one blob, per resolved key: sites with the same $arg/@ values share the decoded strings
+    # (the MAX_CACHED_BLOBS most recently used keys)
     pipelines: Dict[Tuple[Any, ...], TransformPipeline] = {}
-    decoded_blobs: Dict[Tuple[Any, ...], List[Tuple[int, DecodeOutcome]]] = {}
+    decoded_blobs: collections.OrderedDict[Tuple[Any, ...], List[Tuple[int, DecodeOutcome]]] = (
+        collections.OrderedDict())
     pointer_size = _pointer_size(bv)
     for number, site in enumerate(sites):
         if should_cancel is not None and should_cancel():
             return results, True
         if progress is not None and number % PROGRESS_EVERY == 0:
             progress(number, len(sites))
+        if budget.exhausted:
+            results.append(_site_result(budget.skipped(), None, site, recipe))
+            continue
         index = argument_value(site, index_index, mask)
         if index is None:
             results.append(_site_result(_failed(None, f"index argument {index_index} is not a constant at "
@@ -1002,14 +1104,18 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
         try:
             key, bound = _site_binding(bv, pipeline, site, mask, pipelines)
             if table.kind in DECODED_SPLIT_KINDS:
-                if key not in decoded_blobs:
+                if key in decoded_blobs:
+                    decoded_blobs.move_to_end(key)
+                else:
                     decoded_blobs[key] = _decoded_entries(read_bytes(bv, table.base, MAX_TABLE_BLOB), table.kind,
                                                           bound, threshold, table.base, keep_empty=True)
+                    if len(decoded_blobs) > MAX_CACHED_BLOBS:
+                        decoded_blobs.popitem(last=False)
                 entries = decoded_blobs[key]
                 if index >= len(entries):
                     raise ParseError(f"index {index} is past the {len(entries)} strings of the table")
                 offset, outcome = entries[index]
-                results.append(_site_result(outcome, table.base + offset, site, recipe))
+                results.append(_site_result(budget.keep(outcome), table.base + offset, site, recipe))
                 continue
             if table.kind in ("nul", "wnul"):
                 if blob is None:
@@ -1020,7 +1126,7 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
                 offset, data = blob[index]
                 cut = "wnul" if table.kind == "wnul" and terminator == "auto" else terminator
                 outcome = decode_bytes(bound, data, threshold=threshold, terminator=cut, address=table.base + offset)
-                results.append(_site_result(outcome, table.base + offset, site, recipe))
+                results.append(_site_result(budget.keep(outcome), table.base + offset, site, recipe))
                 continue
             size = entry_size(table.kind, pointer_size, table.length_size, table.stride)
             where = table.base + index * size
@@ -1035,7 +1141,7 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
         except DecoderError as exc:
             results.append(_site_result(_failed(None, f"table entry {index}: {exc}"), None, site, recipe))
             continue
-        results.append(_site_result(decoded.outcome, decoded.data_address, site, recipe))
+        results.append(_site_result(budget.keep(decoded.outcome), decoded.data_address, site, recipe))
     if progress is not None:
         progress(len(sites), len(sites))
     return results, False

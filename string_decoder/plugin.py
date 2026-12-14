@@ -859,12 +859,13 @@ def cmd_decode_selection_table(bv: Any, start: int, length: int) -> Optional[Dec
         def report(done: int, total: int) -> None:
             task.report(f"decoding the table at 0x{start:x} ({done}/{total})")
 
+        budget = adapter._OutputBudget()
         results = adapter.decode_selection_table(bv, start, length, selection.pipeline, kind, stride=stride,
                                                  length_size=length_size, source=source,
                                                  threshold=selection.threshold, terminator=terminator,
-                                                 progress=report, should_cancel=lambda: task.cancelled)
+                                                 progress=report, should_cancel=lambda: task.cancelled, budget=budget)
         results = [replace(item, recipe=selection.label) for item in results]
-        notes = []
+        notes = _budget_notes(budget)
         if length > adapter.MAX_TABLE_BLOB:
             notes.append(f"Only the first {adapter.MAX_TABLE_BLOB} of {length} selected bytes were decoded.")
         if task.cancelled:
@@ -1015,10 +1016,12 @@ def _run_calls(bv: Any, func: Any, selection: Selection, options: adapter.CallOp
             progress.append((done, total))
             task.report(f"decoding call sites ({done}/{total})")
 
+        budget = adapter._OutputBudget()
         results, cancelled = adapter.decode_call_sites(
             bv, func, selection.pipeline, options=options, source=source, threshold=selection.threshold,
-            terminator=terminator, progress=report, should_cancel=lambda: task.cancelled, recipe=selection.label)
-        notes = []
+            terminator=terminator, progress=report, should_cancel=lambda: task.cancelled, recipe=selection.label,
+            budget=budget)
+        notes = _budget_notes(budget)
         if cancelled:
             total = progress[-1][1] if progress else len(results)
             notes.append(f"Cancelled after {len(results)} of {total} call sites; results are partial.")
@@ -1099,11 +1102,15 @@ def cmd_decode_table_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
             progress.append((done, total))
             task.report(f"decoding table lookups ({done}/{total})")
 
+        budget = adapter._OutputBudget()
         results, cancelled = adapter.decode_table_calls(
             bv, func, selection.pipeline, table, index_index=index, source=source, threshold=selection.threshold,
-            terminator=terminator, progress=report, should_cancel=lambda: task.cancelled, recipe=selection.label)
+            terminator=terminator, progress=report, should_cancel=lambda: task.cancelled, recipe=selection.label,
+            budget=budget)
         total = progress[-1][1] if progress else len(results)
-        notes = [f"Cancelled after {len(results)} of {total} call sites; results are partial."] if cancelled else []
+        notes = _budget_notes(budget)
+        if cancelled:
+            notes.append(f"Cancelled after {len(results)} of {total} call sites; results are partial.")
         if not results and not cancelled:
             notes.append(f"No calls of {name} were found.")
         if results and not cancelled:
@@ -1114,7 +1121,15 @@ def cmd_decode_table_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
     return _start(f"decode table lookups of {name}", work)
 
 
-def _binding_run(bv: Any, task: DecoderTask, start: int, binding: Dict[str, Any]) -> List[adapter.Decoded]:
+def _budget_notes(budget: adapter._OutputBudget) -> List[str]:
+    """The report note of a run whose decoded output reached the per-run limit (none otherwise)."""
+    note = budget.note()
+    return [note] if note else []
+
+
+def _binding_run(bv: Any, task: DecoderTask, start: int, binding: Dict[str, Any],
+                 budget: Optional[adapter._OutputBudget] = None) -> List[adapter.Decoded]:
+    """Decode the calls of one bound decryptor; ``budget`` is shared by all the bindings of one re-run."""
     func = bv.get_function_at(start)
     if func is None:
         raise ParseError(f"there is no function at 0x{start:x} any more")
@@ -1133,14 +1148,14 @@ def _binding_run(bv: Any, task: DecoderTask, start: int, binding: Dict[str, Any]
                                  table.get("blob"))
         results, _ = adapter.decode_table_calls(bv, func, pipeline, spec, index_index=options["pointer_index"],
                                                 source=source, threshold=threshold, terminator=terminator,
-                                                should_cancel=lambda: task.cancelled, recipe=label)
+                                                should_cancel=lambda: task.cancelled, recipe=label, budget=budget)
         return results
     call_options = adapter.CallOptions(options["pointer_index"], options.get("length_index"),
                                        options.get("length_unit", 1), options.get("length_delta", 0),
                                        options.get("indirect", "none"), True, options.get("follow_wrappers", True))
     results, _ = adapter.decode_call_sites(bv, func, pipeline, options=call_options, source=source,
                                            threshold=threshold, terminator=terminator,
-                                           should_cancel=lambda: task.cancelled, recipe=label)
+                                           should_cancel=lambda: task.cancelled, recipe=label, budget=budget)
     return results
 
 
@@ -1159,15 +1174,18 @@ def cmd_rerun_bindings(bv: Any) -> Optional[DecoderTask]:
     def work(task: DecoderTask) -> List[adapter.Decoded]:
         results: List[adapter.Decoded] = []
         notes = []
+        # one limit for the decoded output of all the bindings together
+        budget = adapter._OutputBudget()
         for number, (start, binding) in enumerate(sorted(bindings.items())):
             if task.cancelled:
                 notes.append(f"Cancelled after {number} of {len(bindings)} decryptors; results are partial.")
                 break
             task.report(f"re-running decryptor {number + 1}/{len(bindings)} at 0x{start:x}")
             try:
-                results += _binding_run(bv, task, start, binding)
+                results += _binding_run(bv, task, start, binding, budget)
             except (DecoderError, KeyError, TypeError, ValueError) as exc:
                 notes.append(f"decryptor at 0x{start:x} skipped: {exc}")
+        notes += _budget_notes(budget)
         selection = Selection(TransformPipeline(), shown, f"{len(bindings)} bound decryptor(s)")
         return _finish(bv, task, "bound decoders", results, selection, config, None, notes)
 

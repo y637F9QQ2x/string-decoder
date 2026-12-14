@@ -78,7 +78,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from string_decoder import __version__
 
-    assert manifest["version"] == "1.0.1" == __version__
+    assert manifest["version"] == "1.0.2" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -143,7 +143,7 @@ def test_readme_sections():
     assert headings[-3:] == ["Development", "Prior art", "License"]
     development = readme.split("\n## Development\n", 1)[1].split("\n## ", 1)[0]
     assert "coverage run -m pytest" in development and "coverage report" in development
-    assert "`BN_INSTALL_DIR`" in development
+    assert "`BN_INSTALL_DIR`" in development and "`STRING_DECODER_PERF`" in development
     limitations = " ".join(readme.split("\n## Limitations\n", 1)[1].split("\n## ", 1)[0].split())
     assert "basE91 is not supported" in limitations
 
@@ -155,11 +155,15 @@ def test_readme_credits_prior_art():
     flat = " ".join(section.split())
     for name in ("CyberChef", "GCHQ", "FLOSS", "Mandiant", "Apache-2.0", "xortool", "hellman", "(MIT)",
                  "StringRecognizer", "Vector 35", "FIPS-197", "RFC 8439", "Bernstein", "Wheeler", "Needham",
-                 "ZeroMQ RFC 32", "MS-XCA", "CryptDeriveKey"):
+                 "ZeroMQ RFC 32", "MS-XCA", "CryptDeriveKey", "Transform", "BOSS", "xusheng6", "DeGObfuscate",
+                 "Jamie Hankins", "Emotet", "Francesco Muroni", "XProtect Remediator Analyzer", "FFRI", "ripr",
+                 "Patrick Biernat", "Obfuscation Detection", "Tim Blazytko", "flare-emu", "Sharingan", "Do Minh Huy",
+                 "Binary Refinery", "Jesko Hüttenhain", "BSD-3-Clause", "XORSearch", "Didier Stevens", "bbcrack",
+                 "Philippe Lagadec", "StringSifter", "BinjaString", "Joey DeFrancesco", "String Recognizers"):
         assert name in flat, name
     assert "No code from these projects is used; this implementation follows the public" in flat
     assert "not affiliated with or endorsed by" in flat
-    assert "Many thanks" in flat
+    assert "Thanks to the authors" in flat
     # credit, not comparison: no claim of being first, best or better than the projects credited
     words = set(re.findall(r"[a-z]+", section.lower()))
     assert not words & {"first", "only", "best", "better", "faster", "superior", "unlike", "outperforms"}

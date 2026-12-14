@@ -247,8 +247,9 @@ Details:
 * **Base64/Base32 decoding** ignores ASCII whitespace and trailing NUL bytes; padding is optional,
   but if present it must be complete. Alphabets must be distinct printable ASCII characters and
   the padding character (or none, `pad=""`) must not be in the alphabet.
-* **Decompression** stops at 16 MiB of output, and LZMA decoders may use at most 256 MiB of memory
-  (no decompression bombs).
+* **Decompression** stops at 16 MiB of output per string, and LZMA decoders may use at most 256 MiB
+  of memory (no decompression bombs). A run over many call sites or table entries keeps at most
+  256 MiB of decoded output in all (see Limitations).
 * Block modes do not pad or unpad by themselves; add `pkcs7_unpad` after a decryption that needs it.
 
 Most steps have an inverse (for example `aes_cbc_decrypt` and `aes_cbc_encrypt`), which the tests
@@ -498,8 +499,12 @@ dialogs say that the saved profiles could not be read and continue with the reci
   to 16 MiB and one string to 1 MiB; call-site decoding handles at most 100,000 call sites (also
   through wrappers), string tables at most 100,000 entries (blobs of 1 MiB; a larger table selection
   is decoded up to its first 1 MiB, and the report says so), Base58/Base62 64 KiB, and brute force
-  1 MiB of input and 16 MiB of output of the recipe before the searched step. The stored last
-  results keep the full text and bytes of the first 64 MiB of results; later ones keep a preview.
+  1 MiB of input and 16 MiB of output of the recipe before the searched step. One run of the
+  call-site, table lookup, table selection or re-run commands keeps at most 256 MiB of encoded
+  bytes, decoded bytes and text over all its results (the strings of all bound decryptors of a re-run
+  together); the string that would go over it and all later ones are reported without their output,
+  and the report says so. The stored last results keep the full text and bytes of the first 64 MiB of
+  results; later ones keep a preview.
 * The ciphers are pure Python. Measured with CPython 3.14 on the development machine, AES,
   ChaCha20 and TEA/XTEA run at roughly 0.5 to 1 MiB/s, RC4 at about 11 MiB/s and the example DSL
   program at about 2.5 MiB/s; XOR and Base64 are much faster. A brute force of the default families
@@ -557,30 +562,91 @@ described above; `tests/data/PROVENANCE.md` records where each part comes from.
 | Environment variable | Effect |
 |---|---|
 | `BN_INSTALL_DIR` | Binary Ninja installation whose Python API sources `tests/test_api_conformance.py` compares the stand-in with (API members the plugin uses, signatures, enum values). Without it the usual installation folders are tried; the module is skipped when none is found, as on CI. |
+| `STRING_DECODER_PERF` | Set to `1` to run the memory measurement of call-site decoding with the shipped 256 MiB output limit per run (12 calls of a string that decompresses to 16 MiB; about 300 MiB of memory). The other tests check the same limit with a lower value. |
 
 Requires Binary Ninja build 10601 or newer. Python 3.10, 3.11, 3.12 and 3.13 are supported.
 
 ## Prior art
 
-Recovering the strings that programs hide is well-trodden ground, and the tools below have served
-analysts for far longer and in far more situations than this plugin. String Decoder is a small,
-independent helper that covers a part of that ground inside Binary Ninja, and its approach owes
-much to what these projects showed. Many thanks to their authors for building and sharing them:
+Thanks to the authors of the projects below, which cover related ground. String Decoder does not
+emulate code: it applies a recipe you give, or a key its search finds, to selections, string tables
+and the arguments of every call of a decryptor, scores each result and writes the plaintext back
+into the database.
 
-- [CyberChef](https://github.com/gchq/CyberChef) by GCHQ (Apache-2.0) lets analysts chain data
-  operations one after another into a "recipe". String Decoder's recipes follow that idea with a much
-  smaller set of steps; for general data transformation, CyberChef is the tool to use.
+- **Binary Ninja** by Vector 35: the hex view's Transform menu transforms data in place, and the
+  `Transform` API decodes and encodes data, with built-in transforms that include Base64, hex, XOR,
+  RC4, AES, DES and Zlib. String Decoder shows decoded text in decompiled code through Binary
+  Ninja's `StringRecognizer` API, whose documentation names obfuscated strings as one of its uses
+  and whose bundled example `examples/python/encoded_strings.py` decodes XOR, add and subtract
+  encoded strings with the operation and key taken from a type attribute.
+- [BOSS](https://github.com/xusheng6/boss) (Binja Obfuscated String Solver) by Vector 35
+  (xusheng6; Apache-2.0) recovers stack strings and decoded strings by running code in Binary
+  Ninja's LLIL emulator; its "Decode strings in this function" command treats the current function
+  as a decoder and emulates its call sites. Its README names FLOSS as its inspiration.
+- Plugins in Binary Ninja's Extension Manager reveal the hidden strings of particular programs and
+  obfuscators:
+  [DeGObfuscate](https://github.com/kryptoslogic/binja_degobfuscate) by Jamie Hankins (Kryptos
+  Logic; MIT) emulates LLIL to recover the strings that obfuscators such as gobfuscate hide in Go
+  binaries, renames the functions that merely produce such a string and, when a name cannot hold
+  the whole string, also comments their call sites;
+  [Emotet API+string deobfuscator](https://github.com/mauronz/binja-emotet) by Francesco Muroni
+  (MIT) replaces the obfuscated strings of unpacked Emotet samples with their original values and
+  tags dynamically imported API functions; and the "Annotate obfuscated strings" command of
+  [XProtect Remediator Analyzer](https://github.com/FFRI/binja-xpr-analyzer) by Koh M. Nakagawa
+  (FFRI Security; Apache-2.0) adds to the database the strings that XProtect Remediator decrypts
+  at run time, read from dumps made with a script that comes with the plugin.
+- [ripr](https://github.com/pbiernat/ripr) by Patrick Biernat (MIT), also in the Extension
+  Manager, packages a selected function or basic blocks as a Python class backed by the Unicorn
+  engine, a way to run a decoding routine that no recipe describes.
+- [Obfuscation Detection](https://github.com/mrphrazer/obfuscation_detection) by Tim Blazytko
+  (GPL-2.0), in the Extension Manager as well, points to functions with uncommon code constructs,
+  string decryption routines among them, which can help to find the decryptor that String
+  Decoder's call-site commands start from.
 - [FLARE FLOSS](https://github.com/mandiant/flare-floss) (FLARE Obfuscated String Solver) by
-  Mandiant (Apache-2.0) recovers stack strings, tight strings and strings that a program decodes at
-  run time, by finding its decoding routines and emulating them. String Decoder emulates nothing: it
-  applies a recipe you give, or a key found by brute force, to the strings passed to a decryptor you
-  choose. For strings decoded by routines you have not identified, FLOSS is the tool to use.
-- [xortool](https://github.com/hellman/xortool) by hellman (MIT) estimates the length of a repeating
-  XOR key and then the key itself from character frequencies. The `xor_multi` search builds on the
-  same classical ideas, among them William F. Friedman's index of coincidence.
+  Mandiant (Apache-2.0) extracts static strings, and recovers stack strings, tight strings and
+  strings that a program decodes at run time by emulating the program's code, including the
+  decoding routines it identifies. Emulation-based tools such as FLOSS, BOSS, flare-emu and ripr
+  suit strings decoded by routines that no recipe describes.
+- [flare-emu](https://github.com/mandiant/flare-emu) by Mandiant (Apache-2.0) combines IDA Pro,
+  Radare2 or Rizin with the Unicorn emulator for analysis scripts; its README shows a script that
+  uses the `iterate` API to reach every call of a string decryption function, emulates that
+  function to decrypt each string and comments each call.
+- [Sharingan](https://github.com/n0pex3/sharingan) by Do Minh Huy and congtrung2k1 (its repository
+  states no license) is an IDA Pro plugin with a drag-and-drop recipe of decryptors (XOR, ADD, SUB,
+  ROL, RC4, AES, DES and Base64, an idea it credits to CyberChef) that previews decrypted strings
+  and comments them at their addresses and cross-references.
+- [CyberChef](https://github.com/gchq/CyberChef) by GCHQ (Apache-2.0) lets analysts chain data
+  operations one after another into a "recipe" in a web app. String Decoder's recipes follow that
+  idea.
+- [Binary Refinery](https://github.com/binref/refinery) by Jesko Hüttenhain (BSD-3-Clause) chains
+  command-line units into pipelines for malware triage, which its README describes as an attempt to
+  implement something like CyberChef on the command line; its `xkey` and `autoxor` units recover
+  repeating XOR and ADD keys by frequency analysis and known-plaintext cribs.
+- [xortool](https://github.com/hellman/xortool) by Aleksei Udovenko, known as hellman (MIT),
+  estimates the length of a repeating XOR key and then the key itself from character frequencies.
+  The `xor_multi` search builds on the same classical ideas, among them William F. Friedman's index
+  of coincidence.
+- [XORSearch](https://blog.didierstevens.com/programs/xorsearch/) by Didier Stevens (public domain)
+  searches a file for a given string under every single-byte XOR key and under ROL, ROT, SHIFT and
+  ADD encodings, and bbcrack, part of [Balbuzard](https://github.com/decalage2/balbuzard) by
+  Philippe Lagadec (BSD 2-clause license), brute-forces XOR, ROL, ADD and combinations of them and
+  uses patterns of interest to tell which algorithm and key were used. String Decoder's brute-force
+  families search similar single-byte and combined transforms.
+- [StringSifter](https://github.com/mandiant/stringsifter) by Mandiant (Apache-2.0) ranks strings
+  by their relevance to malware analysis with a machine learning model, and
+  [BinjaString](https://github.com/jdefrancesco/BinjaString) by Joey DeFrancesco (MIT), in the
+  Extension Manager, scores the strings Binary Ninja found, highlights code references to
+  high-confidence strings and reports content that looks meaningful. String Decoder's plausibility
+  score has a narrower purpose: it rates whether a decoded output reads as text, to tell a right
+  key or recipe from a wrong one.
 
-The display of decoded text in decompiled code relies on Binary Ninja's own `StringRecognizer` API
-by Vector 35.
+[String Recognizers](https://github.com/y637F9QQ2x/string-recognizers) (MIT), another extension of
+this suite, recognizes strings stored in known layouts (Delphi, `BSTR`, `UNICODE_STRING`,
+`std::string`, PE string tables), recovers stack strings and decodes stack blocks and selections
+with chains of byte and 16-bit word operations such as XOR, add, subtract and rotate, or with a
+single-key operation it detects. String Decoder adds ciphers, encodings and decompression, the
+decoding of decryptor call-site arguments and of encrypted string tables, and key searches over
+further families, among them repeating multi-byte XOR keys.
 
 The ciphers, encodings and formats follow their public specifications and documentation: AES (NIST
 FIPS-197 and SP 800-38A); ChaCha20 (RFC 8439, by Y. Nir and A. Langley) and XChaCha20
@@ -588,13 +654,15 @@ FIPS-197 and SP 800-38A); ChaCha20 (RFC 8439, by Y. Nir and A. Langley) and XCha
 (D. J. Bernstein); TEA, XTEA and XXTEA (D. Wheeler and R. Needham); RC4 (the published ARCFOUR
 algorithm); Base64 and Base32 (RFC 4648); Base85 (RFC 1924) and Ascii85 through Python's own
 `base64` module; Z85 (ZeroMQ RFC 32); the Base58 alphabets of Bitcoin, Flickr and Ripple; PBKDF2
-(RFC 8018) through Python's `hashlib`; and Microsoft's documentation of `CryptDeriveKey` and of LZNT1
-([MS-XCA]).
+(RFC 8018) through Python's `hashlib`; zlib, raw Deflate and gzip (RFC 1950, RFC 1951 and RFC 1952),
+LZMA and bzip2 through Python's `zlib`, `lzma` and `bz2` modules; and Microsoft's documentation of
+`CryptDeriveKey` and of LZNT1 ([MS-XCA]).
 
 No code from these projects is used; this implementation follows the public specifications and
-documentation listed above. String Decoder is not affiliated with or endorsed by GCHQ, Mandiant,
-hellman, Vector 35, NIST, the IETF, the ZeroMQ project, Microsoft or any of the authors named above.
-If a credit here is wrong or missing, please open an issue so that it can be corrected.
+documentation listed above. String Decoder is not affiliated with or endorsed by Vector 35,
+Mandiant, GCHQ, Kryptos Logic, FFRI Security, NIST, the IETF, the ZeroMQ project, Microsoft or any
+of the authors named above. If a credit here is wrong or missing, please open an issue so that it
+can be corrected.
 
 ## License
 

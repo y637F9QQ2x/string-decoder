@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import bz2
 import os
 import random
+import tracemalloc
 
 import pytest
 
@@ -328,3 +331,171 @@ def test_clear_annotations_skips_missing_functions_and_failures():
     assert bv.comments.get(BASE) is None
     warnings = [line for level, line, _ in bn.LOG if level == "warn"]
     assert len(warnings) == 3
+
+
+# ---------------------------------------------------------------------------
+# the decoded output one run keeps (regression: many calls of a decompressing decryptor exhausted memory)
+# ---------------------------------------------------------------------------
+
+BOMB_BASE = 0x10000
+BOMB = parse_recipe("base64_decode | bz2_decompress")
+MIB = 1 << 20
+
+
+def bomb(size: int) -> bytes:
+    """A short C string that the BOMB recipe decodes to ``size`` bytes of "A"."""
+    return base64.b64encode(bz2.compress(b"A" * size)) + b"\x00"
+
+
+def bomb_view(size: int = MIB, sites: int = 12, table_entries: int = 0):
+    """The bomb string at BOMB_BASE, a pointer table to it at BOMB_BASE + 0x100 and ``sites`` calls of a decryptor.
+
+    The calls pass the string address (``decrypt``) and their number as a table index (``get_string``).
+    """
+    data = bytearray(0x1000)
+    string = bomb(size)
+    data[:len(string)] = string
+    bv = bn.BinaryView(bytes(data), start=BOMB_BASE)
+    width = A._pointer_size(bv)
+    for index in range(table_entries):
+        bv.write(BOMB_BASE + 0x100 + index * width, BOMB_BASE.to_bytes(width, "little"))
+    decryptor = bv.add_function(0x2000, "decrypt")
+    getter = bv.add_function(0x2800, "get_string")
+    caller = bv.add_function(0x3000, "main", 0x400)
+    for number in range(sites):
+        bv.add_call(caller, 0x3010 + 0x10 * number, decryptor.start, [BOMB_BASE])
+        bv.add_call(caller, 0x3011 + 0x10 * number, getter.start, [number])
+    return bv, decryptor, getter
+
+
+def check_budget(results, limit, expected_count):
+    """The first results that fit are kept whole, the one over the limit and all later ones hold nothing."""
+    assert len(results) == expected_count
+    sizes = [A._retained_size(item.outcome) for item in results]
+    assert sum(sizes) <= limit
+    kept = [item for item in results if item.outcome.ok]
+    assert kept and all(item.outcome.output == b"A" * MIB for item in kept)
+    assert limit // sizes[0] == len(kept) < expected_count  # as many as fit, in order
+    assert all(item.outcome.ok for item in results[:len(kept)])
+    over, *later = results[len(kept):]
+    assert over.outcome.error == f"not kept: the decoded output of one run is limited to {limit >> 20} MiB"
+    assert later and all(item.outcome.error == f"not decoded: this run reached the decoded-output limit of "
+                                               f"{limit >> 20} MiB" for item in later)
+    assert all(item.outcome.source == b"" and item.outcome.text == "" for item in results[len(kept):])
+    warnings = [line for level, line, _ in bn.LOG if level == "warn" and "reached the limit" in line]
+    assert warnings == [f"the decoded output of this run reached the limit of {limit >> 20} MiB; "
+                        "the remaining strings were not decoded"]
+    return len(kept)
+
+
+def test_call_sites_keep_at_most_the_run_output_limit(monkeypatch):
+    monkeypatch.setattr(A, "MAX_RUN_OUTPUT_BYTES", 5 * MIB)
+    bv, decryptor, _ = bomb_view()
+    decodes = []
+    original = A.decode_at
+
+    def counting(*args, **kwargs):
+        decodes.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(A, "decode_at", counting)
+    results, cancelled = A.decode_call_sites(bv, decryptor, BOMB, pointer_index=0)
+    assert not cancelled  # a run that reached the limit still finishes (bindings and reports work)
+    kept = check_budget(results, 5 * MIB, 12)
+    assert len(decodes) == kept + 1  # nothing is decoded after the limit was reached
+    assert [item.call_site for item in results] == [0x3010 + 0x10 * number for number in range(12)]
+
+
+def test_table_lookups_keep_at_most_the_run_output_limit(monkeypatch):
+    monkeypatch.setattr(A, "MAX_RUN_OUTPUT_BYTES", 5 * MIB)
+    bv, _, getter = bomb_view(table_entries=12)
+    results, cancelled = A.decode_table_calls(bv, getter, BOMB, A.TableSpec(BOMB_BASE + 0x100, "pointers"))
+    assert not cancelled
+    check_budget(results, 5 * MIB, 12)
+
+
+def test_table_selections_keep_at_most_the_run_output_limit(monkeypatch):
+    monkeypatch.setattr(A, "MAX_RUN_OUTPUT_BYTES", 5 * MIB)
+    bv, _, _ = bomb_view(table_entries=64)
+    width = A._pointer_size(bv)
+    pointers = A.decode_selection_table(bv, BOMB_BASE + 0x100, 64 * width, BOMB, "pointers")
+    kept = check_budget(pointers, 5 * MIB, 64)
+    assert pointers[kept].data_address == BOMB_BASE  # not kept: the string was decoded
+    assert all(item.data_address is None for item in pointers[kept + 1:])  # not decoded: not even located
+    bn.LOG.clear()
+    string = bomb(MIB)
+    blob = bn.BinaryView(string * 48, start=BOMB_BASE)  # NUL-separated copies of the bomb
+    pieces = A.decode_selection_table(blob, BOMB_BASE, len(string) * 48, BOMB, "nul")
+    check_budget(pieces, 5 * MIB, 48)
+    assert [item.data_address for item in pieces] == [BOMB_BASE + number * len(string) for number in range(48)]
+    assert [item.outcome.address for item in pieces] == [item.data_address for item in pieces]
+
+
+def test_output_budget_charges_shared_outcomes_once(monkeypatch):
+    monkeypatch.setattr(A, "MAX_RUN_OUTPUT_BYTES", 900)
+    budget = A._OutputBudget()
+    assert budget.note() is None and budget.limit == 900
+    shared = DecodeOutcome(BASE, b"x" * 100, b"y" * 200, 0.9, True, "y" * 200, "ascii", full_output=b"y" * 300)
+    assert A._retained_size(shared) == 100 + 300 + 200 + 200
+    assert budget.keep(shared) is shared and budget.keep(shared) is shared and budget.used == 800
+    output = b"z" * 50
+    same = DecodeOutcome(BASE, b"x" * 50, output, 0.9, True, "z" * 50, "ascii", full_output=output)
+    assert A._retained_size(same) == 150  # output and full_output are one object: counted once
+    replaced = budget.keep(same)
+    assert not replaced.ok and replaced.address == BASE and replaced.source == b""
+    assert replaced.error == "not kept: the decoded output of one run is limited to 900 bytes"
+    assert budget.exhausted and budget.used == 800
+    assert budget.skipped(5).address == 5 and "decoded-output limit of 900 bytes" in budget.skipped().error
+    assert "reached the limit of 900 bytes" in budget.note()
+    assert budget.keep(shared) is shared  # charged already
+    assert A._size_text(0) == "0 bytes" and A._size_text(256 * MIB) == "256 MiB"
+
+
+def test_table_blobs_cached_per_key_are_bounded(monkeypatch):
+    monkeypatch.setattr(A, "MAX_CACHED_BLOBS", 2)
+    monkeypatch.setattr(A, "MAX_TABLE_BLOB", 15)
+    bv = bn.BinaryView(C.xor_single(b"one\x00two\x00three\x00", 0x11) + bytes(0x31), start=BASE)
+    getter = bv.add_function(0x2000, "get_string")
+    caller = bv.add_function(0x3000, "main", 0x100)
+    lookups = [(0, 0x11), (0, 0x22), (0, 0x33), (0, 0x11), (0, 0x33), (0, 0x11)]  # (index, key)
+    for number, (index, key) in enumerate(lookups):
+        bv.add_call(caller, 0x3010 + 0x10 * number, getter.start, [index, key])
+    decodes = []
+    original = A._decoded_entries
+
+    def counting(buffer, kind, pipeline, *args, **kwargs):
+        decodes.append(pipeline.config)
+        return original(buffer, kind, pipeline, *args, **kwargs)
+
+    monkeypatch.setattr(A, "_decoded_entries", counting)
+    results, _ = A.decode_table_calls(bv, getter, parse_recipe("xor_single($arg1)"), A.TableSpec(BASE, "nul_decoded"))
+    assert [results[number].outcome.text for number in (0, 3, 5)] == ["one"] * 3
+    # keys 0x11, 0x22 and 0x33 overflow the cache of two and push 0x11 out, so 0x11 is decoded again;
+    # then 0x33 and 0x11 are both cached and reused
+    assert len(decodes) == 4
+    assert results[3].outcome is not results[0].outcome
+    assert results[4].outcome is results[2].outcome and results[5].outcome is results[3].outcome
+
+
+@pytest.mark.skipif(os.environ.get("STRING_DECODER_PERF") != "1",
+                    reason="memory measurement with the shipped 256 MiB limit; set STRING_DECODER_PERF=1 to run it")
+def test_call_sites_stay_under_the_real_limit_with_large_bombs():
+    """End to end with the shipped limit: 12 sites of a 60-byte string that inflates to 16 MiB each.
+
+    Opt-in: it decodes 8 x 16 MiB, about 6 seconds here and 30 under coverage (the tests above check the
+    same limit, lowered).
+    """
+    assert A.MAX_RUN_OUTPUT_BYTES == 256 * MIB and "MAX_RUN_OUTPUT_BYTES" in A.__all__
+    bv, decryptor, _ = bomb_view(16 * MIB)
+    tracemalloc.start()
+    try:
+        results, cancelled = A.decode_call_sites(bv, decryptor, BOMB, pointer_index=0)
+        current, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not cancelled and len(results) == 12
+    assert current <= 256 * MIB + 64 * MIB  # without the limit the results alone held 12 x 32 MiB
+    assert sum(A._retained_size(item.outcome) for item in results) <= A.MAX_RUN_OUTPUT_BYTES
+    kept = [item for item in results if item.outcome.ok]
+    assert 0 < len(kept) < 12 and all(len(item.outcome.output) == 16 * MIB for item in kept)
+    assert "limit of 256 MiB" in results[-1].outcome.error
