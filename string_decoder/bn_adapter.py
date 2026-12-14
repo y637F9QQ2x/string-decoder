@@ -32,7 +32,9 @@ from .core.pipeline import TransformPipeline
 from .core.refs import ArgRef, MemRef, Ref, format_ref
 from .core.report import DEFAULT_PREFIX, MAX_PREVIEW, comment_line, escape_text, merge_comment, strip_comment
 from .core.scoring import DEFAULT_THRESHOLD
-from .core.table import DECODED_SPLIT_KINDS, SPLIT_KINDS, entry_size, parse_entry, split_blob, split_terminated
+from .core.table import (
+    DECODED_SPLIT_KINDS, SPLIT_KINDS, TerminatedSplitter, entry_size, parse_entry, split_blob, split_terminated,
+)
 
 __all__ = [
     "LOGGER_NAME",
@@ -468,11 +470,16 @@ def _entry_strings(bv: Any, spec: TableSpec, buffer: bytes, origin: int, source:
 
 def _decoded_entries(buffer: bytes, kind: str, pipeline: Any, threshold: float, origin: int,
                      keep_empty: bool, *, progress: Optional[Progress] = None,
-                     should_cancel: Optional[ShouldCancel] = None) -> List[Tuple[int, DecodeOutcome]]:
+                     should_cancel: Optional[ShouldCancel] = None,
+                     lazy: bool = False) -> Any:
     """Decode a whole blob with a byte-wise pipeline, then split the decoded text at its (decoded) NULs.
 
     With ``should_cancel`` the entries are cut short when it returns True.
+    Returns the ``(offset, outcome)`` list, or with ``lazy`` a
+    :class:`_DecodedTable` that splits and scores only the entries looked up.
     """
+    if lazy:
+        return _DecodedTable(buffer, kind, pipeline, threshold, origin, keep_empty)
     if pipeline.alignment != 1:
         raise ParseError("splitting at encrypted separators needs a byte-wise recipe (one where decoded byte i "
                          "comes from encoded byte i)")
@@ -483,12 +490,44 @@ def _decoded_entries(buffer: bytes, kind: str, pipeline: Any, threshold: float, 
     for number, (offset, plain) in enumerate(pieces):
         if _stopped(number, len(pieces), progress, should_cancel):
             break
-        end = offset + len(plain)
-        found = width if full[end:end + width] == b"\x00" * width else 0
-        entries.append((offset, make_outcome(buffer[offset:end + found], plain, threshold=threshold,
-                                             address=origin + offset, full_output=full[offset:end + found],
-                                             terminator_width=found, alignment=1)))
+        entries.append((offset, _decoded_piece(buffer, full, offset, plain, width, threshold, origin)))
     return entries
+
+
+def _decoded_piece(buffer: bytes, full: bytes, offset: int, plain: bytes, width: int, threshold: float,
+                   origin: int) -> DecodeOutcome:
+    """The outcome of one piece ``plain`` at ``offset`` of the decoded blob ``full`` (``buffer`` encoded)."""
+    end = offset + len(plain)
+    found = width if full[end:end + width] == b"\x00" * width else 0
+    return make_outcome(buffer[offset:end + found], plain, threshold=threshold, address=origin + offset,
+                        full_output=full[offset:end + found], terminator_width=found, alignment=1)
+
+
+class _DecodedTable:
+    """A ``nul_decoded``/``wnul_decoded`` blob decoded once, split and scored lazily per looked-up index."""
+
+    def __init__(self, buffer: bytes, kind: str, pipeline: Any, threshold: float, origin: int,
+                 keep_empty: bool = True) -> None:
+        if pipeline.alignment != 1:
+            raise ParseError("splitting at encrypted separators needs a byte-wise recipe (one where decoded byte i "
+                             "comes from encoded byte i)")
+        self._buffer = buffer
+        self._full = pipeline.apply(buffer)
+        self._width = 2 if kind == "wnul_decoded" else 1
+        self._threshold = threshold
+        self._origin = origin
+        self._pieces = TerminatedSplitter(self._full, self._width, keep_empty=keep_empty)
+        self._outcomes: Dict[int, DecodeOutcome] = {}
+
+    def entry(self, index: int) -> Tuple[int, DecodeOutcome]:
+        piece = self._pieces.entry(index)
+        if piece is None:
+            raise ParseError(f"index {index} is past the {self._pieces.found} strings of the table")
+        offset, plain = piece
+        if index not in self._outcomes:
+            self._outcomes[index] = _decoded_piece(self._buffer, self._full, offset, plain, self._width,
+                                                   self._threshold, self._origin)
+        return offset, self._outcomes[index]
 
 
 def _record_string(bv: Any, spec: TableSpec, entry: bytes, source: StringSource, pipeline: Any, threshold: float,
@@ -958,8 +997,9 @@ def _resolve_string(bv: Any, site: CallSite, options: CallOptions, source: Strin
         total = record_length * options.length_unit + options.length_delta
         if not 1 <= total <= source.max_length:
             shown = str(record_length) if total == record_length else f"{record_length} ({total} bytes)"
-            return address, None, source, (f"length argument {options.length_index} is {shown}, outside "
-                                           f"1..{source.max_length} at 0x{site.address:x}")
+            what = (f"length argument {options.length_index} is" if options.length_index is not None
+                    else f"the {{pointer, length}} record at 0x{table:x} holds length")
+            return address, None, source, (f"{what} {shown}, outside 1..{source.max_length} at 0x{site.address:x}")
         source = StringSource("fixed", total, source.max_length)
     return address, stack, source, None
 
@@ -1081,12 +1121,12 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
     mask = _address_mask(bv)
     sites = call_sites(bv, func, follow_thunks)
     results: List[Decoded] = []
-    blob: Optional[List[Tuple[int, bytes]]] = None
+    # split lazily (only as far as the largest index looked up) and kept for every site
+    blob: Optional[TerminatedSplitter] = None
     # a table decoded as one blob, per resolved key: sites with the same $arg/@ values share the decoded strings
     # (the MAX_CACHED_BLOBS most recently used keys)
     pipelines: Dict[Tuple[Any, ...], TransformPipeline] = {}
-    decoded_blobs: collections.OrderedDict[Tuple[Any, ...], List[Tuple[int, DecodeOutcome]]] = (
-        collections.OrderedDict())
+    decoded_blobs: collections.OrderedDict[Tuple[Any, ...], _DecodedTable] = collections.OrderedDict()
     pointer_size = _pointer_size(bv)
     for number, site in enumerate(sites):
         if should_cancel is not None and should_cancel():
@@ -1108,22 +1148,20 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
                     decoded_blobs.move_to_end(key)
                 else:
                     decoded_blobs[key] = _decoded_entries(read_bytes(bv, table.base, MAX_TABLE_BLOB), table.kind,
-                                                          bound, threshold, table.base, keep_empty=True)
+                                                          bound, threshold, table.base, keep_empty=True, lazy=True)
                     if len(decoded_blobs) > MAX_CACHED_BLOBS:
                         decoded_blobs.popitem(last=False)
-                entries = decoded_blobs[key]
-                if index >= len(entries):
-                    raise ParseError(f"index {index} is past the {len(entries)} strings of the table")
-                offset, outcome = entries[index]
+                offset, outcome = decoded_blobs[key].entry(index)
                 results.append(_site_result(budget.keep(outcome), table.base + offset, site, recipe))
                 continue
             if table.kind in ("nul", "wnul"):
                 if blob is None:
-                    blob = split_terminated(read_bytes(bv, table.base, MAX_TABLE_BLOB), 2 if table.kind == "wnul" else 1,
-                                            keep_empty=True)
-                if index >= len(blob):
-                    raise ParseError(f"index {index} is past the {len(blob)} strings of the table")
-                offset, data = blob[index]
+                    blob = TerminatedSplitter(read_bytes(bv, table.base, MAX_TABLE_BLOB),
+                                              2 if table.kind == "wnul" else 1, keep_empty=True)
+                piece = blob.entry(index)
+                if piece is None:
+                    raise ParseError(f"index {index} is past the {blob.found} strings of the table")
+                offset, data = piece
                 cut = "wnul" if table.kind == "wnul" and terminator == "auto" else terminator
                 outcome = decode_bytes(bound, data, threshold=threshold, terminator=cut, address=table.base + offset)
                 results.append(_site_result(budget.keep(outcome), table.base + offset, site, recipe))
@@ -1148,11 +1186,18 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
 
 
 def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSource, *,
-                      should_cancel: Optional[ShouldCancel] = None) -> Tuple[List[bytes], int]:
+                      should_cancel: Optional[ShouldCancel] = None, max_strings: Optional[int] = None,
+                      max_bytes: Optional[int] = None,
+                      stats: Optional[Dict[str, int]] = None) -> Tuple[List[bytes], int]:
     """The encoded strings passed to every call of ``func`` (for joint brute force) and the number of calls.
 
     ``should_cancel`` is polled before every call; when it returns True the
-    strings read so far are returned.
+    strings read so far are returned.  Reading stops once more than
+    ``max_strings`` strings or more than ``max_bytes`` bytes were collected
+    (the last string read shows the caller that the limit was reached), so
+    memory stays bounded however many calls there are.  ``stats``, when
+    given, receives ``read``: the number of calls examined before reading
+    stopped (the number of calls when it ran to the end).
     """
     mask = _address_mask(bv)
     sites = call_sites(bv, func, options.follow_thunks)
@@ -1160,9 +1205,15 @@ def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSo
         sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=should_cancel)
     strings: List[bytes] = []
     seen: Set[bytes] = set()
+    collected = 0
+    read = 0
     for site in sites:
         if should_cancel is not None and should_cancel():
             break
+        if (max_strings is not None and len(strings) > max_strings) or (max_bytes is not None
+                                                                         and collected > max_bytes):
+            break
+        read += 1
         address, stack, site_source, error = _resolve_string(bv, site, options, source, mask)
         if error is not None:
             continue
@@ -1173,6 +1224,9 @@ def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSo
         if found.data and found.data not in seen:
             seen.add(found.data)
             strings.append(found.data)
+            collected += len(found.data)
+    if stats is not None:
+        stats["read"] = read
     return strings, len(sites)
 
 
@@ -1241,6 +1295,19 @@ class _Record:
     def size(self) -> int:
         return (len(self.data) + len(self.code) + len(self.highlights) + len(self.data_tags) + len(self.code_tags)
                 + len(self.symbols) + len(self.types))
+
+    def _sets(self) -> Tuple[Set[Any], ...]:
+        return self.data, self.code, self.highlights, self.data_tags, self.code_tags, self.symbols, self.types
+
+    def update(self, other: "_Record") -> None:
+        """Add everything ``other`` records."""
+        for mine, theirs in zip(self._sets(), other._sets()):
+            mine |= theirs
+
+    def discard(self, other: "_Record") -> None:
+        """Drop everything ``other`` records."""
+        for mine, theirs in zip(self._sets(), other._sets()):
+            mine -= theirs
 
 
 def _ints(value: Any) -> List[int]:
@@ -1438,7 +1505,9 @@ def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = A
             applied.statuses.append(reason or "preview: nothing written")
         _store_results(bv, results, applied.statuses)
         return applied
-    record = load_record(bv)
+    # what this run annotates; merged into the stored record at the end, under _STATE_LOCK, so that runs
+    # finishing at the same time on one view do not overwrite each other's record
+    record = _Record()
     decoded: Dict[int, Tuple[str, int]] = {}
     reanalyze: Dict[int, Any] = {}
     if options.tags:
@@ -1509,15 +1578,19 @@ def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = A
                 done.append(f"failed: {exc}")
             applied.statuses.append(", ".join(done) or "nothing to write")
         applied.comments = applied.string_comments + applied.call_comments
-        if record.size() > MAX_RECORDED:
-            applied.failures.append(
-                f"more than {MAX_RECORDED} annotations: the record used by 'Clear decoder annotations' was not updated"
-            )
-        else:
-            try:
-                _store_state(bv, METADATA_KEY, record.to_metadata())
-            except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
-                applied.failures.append(f"could not store the annotation record: {exc}")
+        with _STATE_LOCK:
+            merged = load_record(bv)
+            merged.update(record)
+            if merged.size() > MAX_RECORDED:
+                applied.failures.append(
+                    f"more than {MAX_RECORDED} annotations: the record used by 'Clear decoder annotations' was not "
+                    "updated"
+                )
+            else:
+                try:
+                    _store_state(bv, METADATA_KEY, merged.to_metadata())
+                except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
+                    applied.failures.append(f"could not store the annotation record: {exc}")
         if options.inline_strings and decoded:
             _store_decoded(bv, decoded)
     _store_results(bv, results, applied.statuses)
@@ -1564,7 +1637,8 @@ def result_records(results: Sequence[Decoded], statuses: Sequence[str] = ()) -> 
         text = outcome.text[:MAX_STORED_OUTPUT] if outcome.ok else None
         output_hex = outcome.output[:MAX_STORED_OUTPUT].hex()
         warnings = list(outcome.warnings)
-        size = len(text or "") + len(output_hex)
+        # charged as stored: the state is JSON with ensure_ascii, where a non-ASCII character takes up to 12 bytes
+        size = (len(json.dumps(text, ensure_ascii=True)) - 2 if text else 0) + len(output_hex)
         if not truncating and stored + size > MAX_STORED_BYTES:
             truncating = True
         if truncating:
@@ -1828,10 +1902,17 @@ def clear_annotations_report(bv: Any, prefix: str = DEFAULT_PREFIX) -> ClearResu
         for address in sorted(record.types):
             if attempt("data variable", address, lambda: bv.undefine_user_data_var(address) or True):
                 cleared.types += 1
-        try:
-            bv.remove_metadata(METADATA_KEY)
-        except Exception:
-            pass
+        with _STATE_LOCK:
+            # a decode run that finished meanwhile keeps what it recorded
+            remaining = load_record(bv)
+            remaining.discard(record)
+            try:
+                if remaining.size():
+                    _store_state(bv, METADATA_KEY, remaining.to_metadata())
+                else:
+                    bv.remove_metadata(METADATA_KEY)
+            except Exception:
+                pass
     decoded = decoded_strings(bv)
     _forget_decoded(bv)
     if decoded:

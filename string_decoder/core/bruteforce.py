@@ -105,6 +105,8 @@ AGGREGATES = ("mean", "min")
 _PREFILTER_SHARE = 0.6
 _TEXTISH = bytes(range(0x20, 0x7F)) + b"\t\n\r\x00"
 _CANCEL_EVERY = 256
+#: While candidates are scored, cancellation is polled after about this many scored bytes.
+_SCORE_POLL_BYTES = 16 * 1024
 # a key byte needs this many encrypted bytes to be determined by text statistics (else the key overfits)
 _MIN_COLUMN = 4
 # key bytes kept per column for the column chain solver: _CHOICE_BUDGET / column bytes, between _CHOICES and
@@ -735,6 +737,22 @@ class _Scorer:
         self.terminator = terminator
         self.post = post
         self.aggregate = aggregate
+        # bytes scored since cancellation was last polled; set once a poll inside a scoring found it requested
+        self._unpolled = 0
+        self.cancelled = False
+
+    def _stop(self, size: int, should_cancel: Optional[Callable[[], bool]]) -> bool:
+        """Poll ``should_cancel`` about every :data:`_SCORE_POLL_BYTES` scored bytes (scoring many strings is slow)."""
+        if should_cancel is None:
+            return False
+        if self.cancelled:
+            return True
+        self._unpolled += size + 1
+        if self._unpolled < _SCORE_POLL_BYTES:
+            return False
+        self._unpolled = 0
+        self.cancelled = self.cancelled or bool(should_cancel())
+        return self.cancelled
 
     def _cut(self, output: bytes) -> Tuple[float, bytes]:
         if self.terminator != "auto":
@@ -747,8 +765,10 @@ class _Scorer:
             best = max(best, (score_plaintext(wide), wide), key=lambda item: item[0])
         return best
 
-    def __call__(self, outputs: Sequence[bytes], prefilter: bool) -> Optional[Tuple[float, Tuple[bytes, ...],
-                                                                                    Tuple[float, ...]]]:
+    def __call__(self, outputs: Sequence[bytes], prefilter: bool,
+                 should_cancel: Optional[Callable[[], bool]] = None) -> Optional[Tuple[float, Tuple[bytes, ...],
+                                                                                       Tuple[float, ...]]]:
+        """Score ``outputs``; with ``should_cancel``, None also when cancellation is requested meanwhile."""
         if self.post is not None:
             try:
                 outputs = [self.post.apply(output) for output in outputs]
@@ -759,7 +779,11 @@ class _Scorer:
             junk = sum(len(output.translate(None, _TEXTISH)) for output in outputs)
             if not total or junk > (1.0 - _PREFILTER_SHARE) * total:
                 return None
-        cuts = [self._cut(output) for output in outputs]
+        cuts = []
+        for output in outputs:
+            if self._stop(len(output), should_cancel):
+                return None
+            cuts.append(self._cut(output))
         scores = tuple(score for score, _ in cuts)
         if not any(cut for _, cut in cuts):
             return None
@@ -855,17 +879,29 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
         if digest in seen:
             return
         seen.add(digest)
-        result = scorer(outputs, prefilter)
+        result = scorer(outputs, prefilter, should_cancel)
         if result is not None:
             ranked.append((result[0], penalty(steps, outputs, result[1]), order, steps, family))
+
+    def offer_xor_key(key: bytes, known: Dict[bytes, Optional[_Scored]]) -> None:
+        """Offer a repeating XOR key, with the score the key search already computed when there is one."""
+        steps = _xor_multi_steps(key)
+        if key not in known:
+            offer(steps, tuple(ciphers.xor_multi(head, key) for head in heads), "xor_multi", False)
+            return
+        scored = known[key]
+        if scored is None or scored[0] in seen:
+            return
+        digest, score, cost = scored
+        seen.add(digest)
+        ranked.append((score, cost, order, steps, "xor_multi"))
 
     for family in chosen:
         if family == "xor_multi":
             order = _search_xor_multi(heads, items, max_key_length, crib, crib_offset, terminated, should_cancel,
-                                      scorer, penalty, offer_key=lambda key: offer(
-                                          _xor_multi_steps(key), tuple(ciphers.xor_multi(head, key) for head in heads),
-                                          family, False),
-                                      order=order)
+                                      scorer, penalty, offer_key=offer_xor_key, order=order)
+            if scorer.cancelled:
+                return _finish(items, ranked, top, scorer, penalty, _cancelled)
             continue
         for steps, outputs in _enumerate(family, heads):
             order += 1
@@ -873,6 +909,8 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
                 # already cancelled: only the best candidate is decoded in full
                 return _finish(items, ranked, top, scorer, penalty, _cancelled)
             offer(steps, outputs, family)
+            if scorer.cancelled:  # requested while the candidate was scored
+                return _finish(items, ranked, top, scorer, penalty, _cancelled)
     return _finish(items, ranked, top, scorer, penalty, should_cancel)
 
 
@@ -891,6 +929,8 @@ def _outputs_digest(outputs: Sequence[bytes]) -> bytes:
 
 # (score, penalty, order, steps, family) of a candidate scored on the sample prefixes
 _Ranked = Tuple[float, float, int, Steps, str]
+# (digest of the outputs, score, penalty) of a repeating XOR key scored on the sample prefixes
+_Scored = Tuple[bytes, float, float]
 
 
 def _xor_multi_steps(key: bytes) -> Steps:
@@ -945,19 +985,41 @@ class _KeyPenalty:
 
 def _search_xor_multi(heads: Sequence[bytes], items: Sequence[bytes], max_length: int, crib: bytes,
                       crib_offset: Optional[int], terminated: bool, should_cancel: Optional[Callable[[], bool]],
-                      scorer: "_Scorer", penalty: _KeyPenalty, offer_key: Callable[[bytes], None], order: int) -> int:
+                      scorer: "_Scorer", penalty: _KeyPenalty,
+                      offer_key: Callable[[bytes, Dict[bytes, Optional[_Scored]]], None], order: int) -> int:
+    # the score of every key ranked here, so that offering it does not score all the strings again
+    known: Dict[bytes, Optional[_Scored]] = {}
+
     def rank(key: bytes) -> float:
         outputs = tuple(ciphers.xor_multi(head, key) for head in heads)
-        result = scorer(outputs, False)
-        return -1.0 if result is None else result[0] - penalty(_xor_multi_steps(key), outputs, result[1])
+        result = scorer(outputs, False, should_cancel)
+        if result is None:
+            if not scorer.cancelled:
+                known[key] = None
+            return -1.0
+        cost = penalty(_xor_multi_steps(key), outputs, result[1])
+        known[key] = (_outputs_digest(outputs), result[0], cost)
+        return result[0] - cost
+
+    def stop() -> bool:
+        """Cancellation, polled between steps: once requested, only the keys already scored are offered."""
+        if not scorer.cancelled and should_cancel is not None and should_cancel():
+            scorer.cancelled = True
+        return scorer.cancelled
 
     solved: List[Tuple[float, bytes, Dict[int, List[int]]]] = []
     for key, choices in _xor_multi_keys(heads, items, max_length, crib, crib_offset, terminated, should_cancel):
-        solved.append((rank(key), key, choices))
+        value = rank(key)
+        if scorer.cancelled:
+            break
+        solved.append((value, key, choices))
     solved.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
     # refine the best ranked keys and the best key of each length the index of coincidence favours
-    favoured = [length for length, _ in estimate_key_lengths(heads, max_length) if length > 1][:_REFINE_FAVOURED]
-    refine = set(range(min(_REFINE_LENGTHS, len(solved))))
+    # (not once cancelled, which the key search may have seen without saying so)
+    cancelled = stop()
+    favoured = [] if cancelled else \
+        [length for length, _ in estimate_key_lengths(heads, max_length) if length > 1][:_REFINE_FAVOURED]
+    refine = set() if cancelled else set(range(min(_REFINE_LENGTHS, len(solved))))
     for length in favoured:
         first = next((index for index, item in enumerate(solved) if len(item[1]) == length), None)
         if first is not None:
@@ -983,8 +1045,10 @@ def _search_xor_multi(heads: Sequence[bytes], items: Sequence[bytes], max_length
         keys.append(_period(key))
     for key in dict.fromkeys(keys):
         if len(key) > 1:
+            if key not in known and stop():
+                continue  # cancelled: scoring it would read every string again
             order += 1
-            offer_key(key)
+            offer_key(key, known)
     return order
 
 

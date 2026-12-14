@@ -166,7 +166,9 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
 * Integers: decimal, `0x...`, `0o...`, `0b...`, optionally negative. Decimal literals with a leading
   zero are rejected.
 * Byte strings: `hex:0102ff`, or a quoted string (`"..."` or `'...'`), which means its UTF-8 bytes.
-  Escapes: `\\ \" \' \n \r \t \0 \xHH`.
+  Escapes: `\\ \" \' \n \r \t \0 \xHH`. In a byte parameter or a key derivation argument, `\xHH`
+  is the single raw byte `HH` (as in C); in a text parameter (an alphabet, `pad`, a `dsl` program)
+  it is the character U+00HH.
 * Words: `add`, `sub`, `big`, `little`, `true`, `false`, alphabet names such as `std`, `urlsafe`,
   `hex`, `zbase32`, `bitcoin`, and `none`.
 * **Key derivations** compute byte parameters when the recipe is parsed:

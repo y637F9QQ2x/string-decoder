@@ -59,7 +59,8 @@ _BASE64_NAMES = MappingProxyType({ciphers.URLSAFE_BASE64: "urlsafe", ciphers.STD
 _BASE32_NAMES = MappingProxyType({ciphers.HEX_BASE32: "hex", ciphers.ZBASE32: "zbase32", ciphers.STD_BASE32: "std"})
 _RADIX = MappingProxyType({"0x": 16, "0o": 8, "0b": 2})
 
-Token = Tuple[str, Any, int]  # (kind, value, offset); kinds: name int str bytes ref punct eof
+Token = Tuple[str, Any, int]  # (kind, value, offset); kinds: name int str quoted bytes ref punct eof
+# "quoted" is a quoted string holding a \x80..\xff escape; its value is (text, raw bytes)
 MAX_DERIVATION_DEPTH = 4
 #: Key derivations in one recipe (nested ones included).
 MAX_DERIVATIONS = 16
@@ -94,27 +95,39 @@ def _string_token(text: str, pos: int) -> Tuple[Token, int]:
     quote_char = text[pos]
     pos += 1
     chars: List[str] = []
+    # the same string as bytes: text as UTF-8, but every \xHH escape as the single raw byte HH
+    raw: List[bytes] = []
+    raw_escape = False
     while True:
         if pos >= len(text):
             raise ParseError(f"unterminated string starting at offset {start}")
         char = text[pos]
         if char == quote_char:
+            if raw_escape:
+                # a \x80..\xff escape means a raw byte (as in C) where bytes are expected, and the code
+                # point U+0080..U+00FF where text is expected: the parser picks one by the parameter
+                return ("quoted", ("".join(chars), b"".join(raw)), start), pos + 1
             return ("str", "".join(chars), start), pos + 1
         if char == "\\":
             escape = text[pos + 1:pos + 2]
             if escape in _ESCAPES:
                 chars.append(_ESCAPES[escape])
+                raw.append(_ESCAPES[escape].encode("utf-8"))
                 pos += 2
             elif escape == "x":
                 digits = text[pos + 2:pos + 4]
                 if len(digits) != 2 or any(d not in _HEX for d in digits):
                     raise ParseError(f"\\x escape at offset {pos} needs two hex digits")
-                chars.append(chr(int(digits, 16)))
+                value = int(digits, 16)
+                chars.append(chr(value))
+                raw.append(bytes((value,)))
+                raw_escape = raw_escape or value >= 0x80
                 pos += 4
             else:
                 raise ParseError(f"unknown escape {text[pos:pos + 2]!r} at offset {pos}")
             continue
         chars.append(char)
+        raw.append(char.encode("utf-8", "surrogatepass"))
         pos += 1
 
 
@@ -188,6 +201,8 @@ def _describe(token: Token) -> str:
         return "the end of the recipe"
     if kind == "bytes":
         return "hex:" + value.hex()
+    if kind == "quoted":
+        return repr(value[0])
     if kind == "ref":
         return format_ref(value)
     return repr(value)
@@ -264,18 +279,22 @@ class _Parser:
                 key = spec.params[len(params)].name
             if key in params:
                 raise ParseError(f"{spec.name} got {key!r} twice (offset {token[2]})")
-            params[key] = self._value()
+            # only a bytes parameter reads a \x80..\xff escape as the raw byte; text parameters keep the text
+            as_bytes = any(param.name == key and param.kind == "bytes" for param in spec.params)
+            params[key] = self._value(as_bytes=as_bytes)
             if not self._is_punct(","):
                 break
             self._next()
         self._expect_punct(")")
         return spec.name, params
 
-    def _value(self, depth: int = 0) -> Any:
+    def _value(self, depth: int = 0, as_bytes: bool = True) -> Any:
         token = self._next()
         kind, value, offset = token
         if kind in ("int", "str", "bytes", "ref"):
             return value
+        if kind == "quoted":
+            return value[1] if as_bytes else value[0]
         if kind == "name":
             if self._is_punct("(") and value in DERIVATIONS:
                 return self._derivation(value, offset, depth)

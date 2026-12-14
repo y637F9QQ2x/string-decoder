@@ -247,7 +247,7 @@ _SPECS: Tuple[StepSpec, ...] = (
               ParamSpec("counter_endian", "choice", "big", choices=("big", "little"), doc="counter byte order")),
              "AES-CTR (big- or little-endian counter)", _inverse_to("aes_ctr"), alignment=1),
     StepSpec("chacha20", ciphers.chacha20,
-             (ParamSpec("key", "bytes", sizes=(32,), doc="32-byte key"),
+             (ParamSpec("key", "bytes", sizes=(32, 16), doc="32-byte (or 16-byte with an 8-byte nonce) key"),
               ParamSpec("nonce", "bytes", sizes=(12, 8, 24), doc="12-byte (RFC 8439), 8-byte or 24-byte (XChaCha20)"),
               ParamSpec("counter", "int", 0, 0, (1 << 64) - 1, doc="initial block counter"),
               _STREAM_ROUNDS),

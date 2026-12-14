@@ -8,6 +8,7 @@ runs in a cancellable :class:`DecoderTask` (a ``BackgroundTaskThread``).
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
 import os
@@ -90,6 +91,8 @@ __all__ = [
 
 _REGISTERED = False
 _PROFILE_LOCK = threading.Lock()
+#: path -> (SHA-256 of the profiles file, the profiles parsed from it); guarded by _PROFILE_LOCK.
+_PROFILE_CACHE: Dict[str, Tuple[bytes, Tuple[DecoderProfile, ...]]] = {}
 _SESSION_INPUTS: Dict[str, Any] = {}
 _RECOGNIZER: List[Any] = []
 
@@ -394,17 +397,22 @@ def load_profiles(path: str, *, missing_ok: bool = True) -> List[DecoderProfile]
     At most :data:`~.core.profiles.MAX_FILE_BYTES` (plus one, to detect a
     larger file) are read; :func:`~.core.profiles.loads_profiles` parses them.
     """
+    raw = _read_profiles_file(path, missing_ok=missing_ok)
+    return [] if raw is None else loads_profiles(raw)
+
+
+def _read_profiles_file(path: str, *, missing_ok: bool) -> Optional[bytes]:
     limit = _profiles.MAX_FILE_BYTES
     try:
         with open(path, "rb") as stream:
             raw = stream.read(limit + 1)
     except FileNotFoundError:
         if missing_ok:
-            return []
+            return None
         raise
     if len(raw) > limit:
         raise ParseError(f"profiles file is larger than {limit} bytes")
-    return loads_profiles(raw)
+    return raw
 
 
 def _profiles_file() -> str:
@@ -417,7 +425,19 @@ def _profiles_file() -> str:
 def load_user_profiles() -> List[DecoderProfile]:
     """The saved profiles (raises :class:`ParseError`/``OSError`` when the file is unusable)."""
     with _PROFILE_LOCK:
-        return load_profiles(_profiles_file())
+        path = _profiles_file()
+        raw = _read_profiles_file(path, missing_ok=True)
+        if raw is None:
+            return []
+        # every decode dialog reads the profiles on the UI thread: re-parse (and re-validate) only changed content
+        digest = hashlib.sha256(raw).digest()
+        cached = _PROFILE_CACHE.get(path)
+        if cached is not None and cached[0] == digest:
+            return list(cached[1])
+        profiles = loads_profiles(raw)
+        _PROFILE_CACHE.clear()
+        _PROFILE_CACHE[path] = (digest, tuple(profiles))
+        return profiles
 
 
 def _update_profiles(change: Callable[[List[DecoderProfile]], List[DecoderProfile]]) -> List[DecoderProfile]:
@@ -673,6 +693,15 @@ def _source_from(form: _Form, config: Config, profile: Optional[DecoderProfile] 
     if layout == "fixed":
         return adapter.StringSource("fixed", length, max(length, config.max_length), unit, delta)
     return adapter.StringSource(layout, None, length, unit, delta)
+
+
+def _profile_length(source: adapter.StringSource) -> int:
+    """The profile ``max_length`` that gives ``source`` back through :func:`_source_from`.
+
+    For the fixed layout that is the fixed length the user entered, not the
+    read limit (which is at least the maxLength setting).
+    """
+    return source.length if source.layout == "fixed" and source.length else source.max_length
 
 
 def _terminator_from(form: _Form, profile: Optional[DecoderProfile] = None) -> str:
@@ -1135,7 +1164,9 @@ def _binding_run(bv: Any, task: DecoderTask, start: int, binding: Dict[str, Any]
         raise ParseError(f"there is no function at 0x{start:x} any more")
     pipeline = TransformPipeline.from_config(binding["pipeline"])
     options = binding["options"]
-    stored = binding.get("source") or {}
+    stored = binding.get("source")
+    if not isinstance(stored, dict):  # missing, or corrupt metadata: the defaults, as for an old binding
+        stored = {}
     source = adapter.StringSource(stored.get("layout", "cstring"), stored.get("length"),
                                   stored.get("max_length", DEFAULT_MAX_LENGTH), stored.get("unit", 1),
                                   stored.get("delta", 0))
@@ -1183,7 +1214,7 @@ def cmd_rerun_bindings(bv: Any) -> Optional[DecoderTask]:
             task.report(f"re-running decryptor {number + 1}/{len(bindings)} at 0x{start:x}")
             try:
                 results += _binding_run(bv, task, start, binding, budget)
-            except (DecoderError, KeyError, TypeError, ValueError) as exc:
+            except (DecoderError, AttributeError, KeyError, TypeError, ValueError) as exc:
                 notes.append(f"decryptor at 0x{start:x} skipped: {exc}")
         notes += _budget_notes(budget)
         selection = Selection(TransformPipeline(), shown, f"{len(bindings)} bound decryptor(s)")
@@ -1481,7 +1512,9 @@ def cmd_brute_force_at(bv: Any, address: int) -> Optional[DecoderTask]:
         return _start("decode string", work)
 
     return _run_brute(bv, f"brute force of the string at 0x{where:x}", samples, options, apply,
-                      {"layout": source.layout, "max_length": source.max_length})
+                      {"layout": source.layout, "max_length": _profile_length(source),
+                       "length_unit": source.unit if source.unit != 1 else None,
+                       "length_delta": source.delta or None})
 
 
 def cmd_brute_force_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
@@ -1508,9 +1541,17 @@ def cmd_brute_force_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
         return None
 
     def samples(task: DecoderTask) -> Tuple[List[bytes], Optional[int], List[str]]:
+        stats: Dict[str, int] = {}
         strings, total = adapter.call_site_strings(bv, func, call_options, source,
-                                                   should_cancel=lambda: task.cancelled)
-        notes = [f"{len(strings)} distinct string(s) from {total} call(s)."]
+                                                   should_cancel=lambda: task.cancelled, max_strings=MAX_SAMPLES,
+                                                   max_bytes=BRUTE_FORCE_MAX_INPUT, stats=stats)
+        read = stats.get("read", total)
+        if read < total and not task.cancelled:
+            # reading stopped at the sample limits: the count covers only the calls read
+            notes = [f"{len(strings)} distinct string(s) from the first {read} of {total} call(s) "
+                     "(reading stopped at the sample limits)."]
+        else:
+            notes = [f"{len(strings)} distinct string(s) from {total} call(s)."]
         budget = 0
         kept: List[bytes] = []
         for item in strings:
@@ -1530,7 +1571,7 @@ def cmd_brute_force_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
         return _run_calls(bv, func, selection, call_options, source, options.terminator, read_config(), annotate)
 
     return _run_brute(bv, f"brute force of the calls of {adapter._name(func)}", samples, options, apply, {
-        "layout": source.layout, "max_length": source.max_length, "pointer_index": call_options.pointer_index,
+        "layout": source.layout, "max_length": _profile_length(source), "pointer_index": call_options.pointer_index,
         "length_index": call_options.length_index, "length_unit": call_options.length_unit,
         "length_delta": call_options.length_delta, "indirect": call_options.indirect}, joint=True)
 

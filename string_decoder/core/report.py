@@ -242,14 +242,17 @@ def outcomes_report(title: str, outcomes: Sequence[DecodeOutcome], recipe: Optio
                 if row.function_start is not None:
                     name = md_escape(escape_text(function or f"sub_{row.function_start:x}", 200))
                     function = _Raw(f"[{name}](binaryninja://?expr=0x{row.function_start:x})")
+                elif function:
+                    function = escape_text(function, 200)
                 cells += [_Raw(address_link(row.call_site)), function or "-"]
             cells += [f"{outcome.score:.3f}", "yes" if outcome.plausible else "no",
                       outcome.encoding if outcome.error is None else "-"]
             if statuses:
-                cells.append(row.status or "-")
+                # statuses quote exception text and warnings quote symbol names: keep each cell on one line
+                cells.append(escape_text(row.status or "", 2000) or "-")
             cells.append(preview(outcome))
             if warned:
-                cells.append("; ".join(outcome.warnings) or "-")
+                cells.append(escape_text("; ".join(outcome.warnings), 2000) or "-")
             yield cells
 
     lines.extend(_table(header, table_rows(), len(outcomes)))

@@ -216,6 +216,8 @@ def _random_step(rng: random.Random):
         params["key"] = bytes(rng.randrange(256) for _ in range(32))
     if name == "aes_ctr" and "nonce" in params and len(params["nonce"]) < 16:
         params["counter"] = min(params.get("counter", 0), (1 << (8 * (16 - len(params["nonce"])))) - 1)
+    if name == "chacha20" and len(params["nonce"]) != 8 and len(params["key"]) == 16:
+        params["key"] = bytes(rng.randrange(256) for _ in range(32))  # 16-byte keys need the 8-byte nonce
     if name == "chacha20" and len(params["nonce"]) == 12:
         params["counter"] = min(params.get("counter", 0), 0xFFFFFFFF)
     if name.startswith("base") and params.get("pad") == "." and params.get("alphabet") not in (None, "std", "urlsafe",

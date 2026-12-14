@@ -21,7 +21,7 @@ Every function bounds-checks its reads and raises :class:`~.errors.ParseError`.
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from .bytereader import ByteReader
 from .ciphers import as_bytes
@@ -34,6 +34,7 @@ __all__ = (
     "RECORD_KINDS",
     "MAX_ENTRIES",
     "split_terminated",
+    "TerminatedSplitter",
     "split_stride",
     "split_blob",
     "parse_pointers",
@@ -106,6 +107,52 @@ def split_terminated(buffer: bytes, width: int = 1, *, keep_empty: bool = False)
             entries.append((offset, content))
             _limit(entries)
     return entries
+
+
+class TerminatedSplitter:
+    """:func:`split_terminated` done lazily, for index-based lookups into a blob.
+
+    :meth:`entry` splits only as far as the entry asked for, so a table
+    followed by a long run of NULs (padding, zero-filled data) neither hits
+    :data:`MAX_ENTRIES` nor is split in full for a small index.  The entries
+    found so far are kept for later lookups.
+    """
+
+    def __init__(self, buffer: bytes, width: int = 1, *, keep_empty: bool = False) -> None:
+        buffer = as_bytes(buffer, "buffer")
+        if width not in (1, 2) or isinstance(width, bool):
+            raise ParseError(f"terminator width must be 1 or 2, got {width!r}")
+        self._reader = ByteReader(buffer)
+        self._width = width
+        self._keep_empty = keep_empty
+        self._entries: List[Tuple[int, bytes]] = []
+        self._done = False
+
+    @property
+    def found(self) -> int:
+        """The number of entries split off so far (all of them once :meth:`entry` returned None)."""
+        return len(self._entries)
+
+    def entry(self, index: int) -> Optional[Tuple[int, bytes]]:
+        """``(offset, bytes)`` of entry ``index``, or None when the blob holds fewer entries."""
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ParseError(f"a table index must be a non-negative integer, got {index!r}")
+        if index >= MAX_ENTRIES:
+            raise ParseError(f"index {index} is past the {MAX_ENTRIES} entries a table may have")
+        reader = self._reader
+        separator = b"\x00" * self._width
+        while len(self._entries) <= index and not self._done:
+            if reader.at_end():
+                self._done = True
+                break
+            offset = reader.position
+            content, found = reader.read_until(separator, reader.remaining)
+            if not found and not content:
+                self._done = True  # a trailing odd byte of a UTF-16 blob
+                break
+            if content or self._keep_empty:
+                self._entries.append((offset, content))
+        return self._entries[index] if index < len(self._entries) else None
 
 
 def split_stride(buffer: bytes, stride: int) -> List[Tuple[int, bytes]]:
