@@ -10,7 +10,9 @@ Every algorithm is implemented here from its public description, with no
 code taken from other implementations: RC4 (the published ARCFOUR key
 schedule and generator); AES as specified in NIST FIPS-197 (key sizes
 128/192/256; ECB/CBC/CFB/OFB/CTR as in NIST SP 800-38A, with a big- or
-little-endian CTR counter); ChaCha20 as in RFC 8439 (plus the original 64-bit
+little-endian CTR counter); DES as specified in FIPS 46-3 and Triple DES
+(EDE, two or three keys) as in NIST SP 800-67, in ECB and CBC mode; ChaCha20
+as in RFC 8439 (plus the original 64-bit
 nonce layout, reduced-round variants and XChaCha20/HChaCha20 as described in
 draft-irtf-cfrg-xchacha); Salsa20, HSalsa20 and XSalsa20 as in D. J.
 Bernstein's specifications; TEA, XTEA and XXTEA (Corrected Block TEA) as
@@ -65,6 +67,10 @@ __all__ = (
     "aes_cfb_encrypt",
     "aes_cfb_decrypt",
     "aes_ofb",
+    "des_ecb_encrypt",
+    "des_ecb_decrypt",
+    "des_cbc_encrypt",
+    "des_cbc_decrypt",
     "chacha20_block",
     "chacha20",
     "hchacha20",
@@ -631,6 +637,219 @@ def aes_ofb(data: BytesLike, key: BytesLike, iv: BytesLike, *, should_cancel: Sh
         block = _encrypt_block(block, round_keys)
         stream.append(block)
     return _xor(data, b"".join(stream))
+
+
+# ---------------------------------------------------------------------------
+# DES and Triple DES (FIPS 46-3, NIST SP 800-67)
+# ---------------------------------------------------------------------------
+
+# the tables of FIPS 46-3; bit positions count from 1 at the most significant bit
+_DES_IP = (
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+)
+_DES_FP = tuple(_DES_IP.index(position) + 1 for position in range(1, 65))  # IP^-1
+_DES_P = (
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+    2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+)
+_DES_PC1 = (
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
+    10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
+    14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+)
+_DES_PC2 = (
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10,
+    23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48,
+    44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+)
+_DES_SHIFTS = (1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1)
+_DES_SBOXES = (
+    (14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
+     0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+     4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
+     15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13),
+    (15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
+     3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
+     0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
+     13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9),
+    (10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
+     13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+     13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
+     1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12),
+    (7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
+     13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+     10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
+     3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14),
+    (2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
+     14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+     4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
+     11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3),
+    (12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
+     10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+     9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
+     4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13),
+    (4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
+     13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+     1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+     6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12),
+    (13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+     1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+     7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+     2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11),
+)
+_DES_KEY_SIZES = (8, 16, 24)
+
+
+def _permute(value: int, table: Sequence[int], width: int) -> int:
+    """The bits of the ``width``-bit ``value`` at the (1-based, MSB first) positions of ``table``."""
+    out = 0
+    for position in table:
+        out = (out << 1) | ((value >> (width - position)) & 1)
+    return out
+
+
+def _byte_tables(table: Sequence[int]) -> Tuple[Tuple[int, ...], ...]:
+    """Per input byte (most significant first) and value: its bits placed by the 64-bit permutation ``table``."""
+    placed = [0] * 65
+    for index, position in enumerate(table):
+        placed[position] |= 1 << (63 - index)
+    tables = []
+    for byte in range(8):
+        values = [0] * 256
+        for value in range(1, 256):
+            low = value & -value  # the lowest set bit: position 8 * byte + 8 - bit index
+            values[value] = values[value ^ low] | placed[8 * byte + 8 - low.bit_length() + 1]
+        tables.append(tuple(values))
+    return tuple(tables)
+
+
+def _sp_tables() -> Tuple[Tuple[int, ...], ...]:
+    """S-box ``j`` followed by the permutation P, for every 6-bit input (row = outer bits, column = inner bits)."""
+    tables = []
+    for box, sbox in enumerate(_DES_SBOXES):
+        values = []
+        for six in range(64):
+            row = ((six >> 4) & 2) | (six & 1)
+            column = (six >> 1) & 0xF
+            values.append(_permute(sbox[16 * row + column] << (28 - 4 * box), _DES_P, 32))
+        tables.append(tuple(values))
+    return tuple(tables)
+
+
+_DES_IP_TABLES = _byte_tables(_DES_IP)
+_DES_FP_TABLES = _byte_tables(_DES_FP)
+_DES_SP = _sp_tables()
+
+
+def _des_subkeys(key: bytes) -> Tuple[Tuple[int, ...], ...]:
+    """The 16 round keys of an 8-byte DES key, each as eight 6-bit S-box inputs (parity bits are ignored)."""
+    permuted = _permute(int.from_bytes(key, "big"), _DES_PC1, 64)
+    c, d = permuted >> 28, permuted & 0xFFFFFFF
+    subkeys = []
+    for shift in _DES_SHIFTS:
+        c = ((c << shift) | (c >> (28 - shift))) & 0xFFFFFFF
+        d = ((d << shift) | (d >> (28 - shift))) & 0xFFFFFFF
+        subkey = _permute((c << 28) | d, _DES_PC2, 56)
+        subkeys.append(tuple((subkey >> (42 - 6 * box)) & 0x3F for box in range(8)))
+    return tuple(subkeys)
+
+
+def _des_permute64(block: int, tables: Tuple[Tuple[int, ...], ...]) -> int:
+    out = 0
+    for byte in range(8):
+        out |= tables[byte][(block >> (56 - 8 * byte)) & 0xFF]
+    return out
+
+
+def _des_block(block: int, subkeys: Sequence[Tuple[int, ...]]) -> int:
+    """One DES encryption (or, with the round keys reversed, decryption) of a 64-bit block."""
+    block = _des_permute64(block, _DES_IP_TABLES)
+    left, right = block >> 32, block & MASK32
+    sp = _DES_SP
+    for k in subkeys:
+        # E: chunk j is bits 4j .. 4j+5 of R with R0 = R32 and R33 = R1 (34 bits: R32, R1..R32, R1)
+        x = ((right & 1) << 33) | (right << 1) | (right >> 31)
+        f = (sp[0][((x >> 28) & 0x3F) ^ k[0]] | sp[1][((x >> 24) & 0x3F) ^ k[1]]
+             | sp[2][((x >> 20) & 0x3F) ^ k[2]] | sp[3][((x >> 16) & 0x3F) ^ k[3]]
+             | sp[4][((x >> 12) & 0x3F) ^ k[4]] | sp[5][((x >> 8) & 0x3F) ^ k[5]]
+             | sp[6][((x >> 4) & 0x3F) ^ k[6]] | sp[7][(x & 0x3F) ^ k[7]])
+        left, right = right, left ^ f
+    return _des_permute64((right << 32) | left, _DES_FP_TABLES)
+
+
+def _des_schedule(key: BytesLike) -> Tuple[Tuple[Tuple[Tuple[int, ...], ...], ...],
+                                            Tuple[Tuple[Tuple[int, ...], ...], ...]]:
+    """``(encrypt, decrypt)`` round-key lists: one DES for an 8-byte key, EDE Triple DES for 16 or 24 bytes.
+
+    A 16-byte key is two-key Triple DES (K1, K2, K1); a 24-byte key is
+    three-key Triple DES (K1, K2, K3) as in NIST SP 800-67.
+    """
+    key = _key(key, "DES key", _DES_KEY_SIZES)
+    if len(key) == 8:
+        forward = _des_subkeys(key)
+        return (forward,), (tuple(reversed(forward)),)
+    k1, k2 = _des_subkeys(key[:8]), _des_subkeys(key[8:16])
+    k3 = _des_subkeys(key[16:24]) if len(key) == 24 else k1
+    # encrypt with K1, decrypt with K2, encrypt with K3; decryption runs the inverse in reverse order
+    encrypt = (k1, tuple(reversed(k2)), k3)
+    decrypt = (tuple(reversed(k3)), k2, tuple(reversed(k1)))
+    return encrypt, decrypt
+
+
+def _des_run(block: int, stages: Sequence[Sequence[Tuple[int, ...]]]) -> int:
+    for subkeys in stages:
+        block = _des_block(block, subkeys)
+    return block
+
+
+def _des_ecb(data: BytesLike, key: BytesLike, decrypt: bool, should_cancel: ShouldCancel) -> bytes:
+    data = as_bytes(data)
+    stages = _des_schedule(key)[1 if decrypt else 0]
+    _whole_blocks(data, 8, "DES-ECB")
+    return b"".join(_des_run(int.from_bytes(data[offset:offset + 8], "big"), stages).to_bytes(8, "big")
+                    for offset in _polled(range(0, len(data), 8), should_cancel))
+
+
+def des_ecb_encrypt(data: BytesLike, key: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
+    """DES / Triple DES ECB encryption (8, 16 or 24-byte key; no padding, whole 8-byte blocks)."""
+    return _des_ecb(data, key, False, should_cancel)
+
+
+def des_ecb_decrypt(data: BytesLike, key: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
+    """DES / Triple DES ECB decryption (8, 16 or 24-byte key; no unpadding, whole 8-byte blocks)."""
+    return _des_ecb(data, key, True, should_cancel)
+
+
+def des_cbc_encrypt(data: BytesLike, key: BytesLike, iv: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
+    """DES / Triple DES CBC encryption (8, 16 or 24-byte key, 8-byte IV; no padding)."""
+    data = as_bytes(data)
+    stages = _des_schedule(key)[0]
+    previous = int.from_bytes(_key(iv, "IV", (8,)), "big")
+    _whole_blocks(data, 8, "DES-CBC")
+    out = []
+    for offset in _polled(range(0, len(data), 8), should_cancel):
+        previous = _des_run(int.from_bytes(data[offset:offset + 8], "big") ^ previous, stages)
+        out.append(previous.to_bytes(8, "big"))
+    return b"".join(out)
+
+
+def des_cbc_decrypt(data: BytesLike, key: BytesLike, iv: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
+    """DES / Triple DES CBC decryption (8, 16 or 24-byte key, 8-byte IV; no unpadding)."""
+    data = as_bytes(data)
+    stages = _des_schedule(key)[1]
+    previous = int.from_bytes(_key(iv, "IV", (8,)), "big")
+    _whole_blocks(data, 8, "DES-CBC")
+    out = []
+    for offset in _polled(range(0, len(data), 8), should_cancel):
+        block = int.from_bytes(data[offset:offset + 8], "big")
+        out.append((_des_run(block, stages) ^ previous).to_bytes(8, "big"))
+        previous = block
+    return b"".join(out)
 
 
 # ---------------------------------------------------------------------------

@@ -27,6 +27,12 @@ standard's text other than NIST's, from a paper, or from another project's test 
 - The AES examples of NIST FIPS-197 (Appendices A to C) and NIST SP 800-38A (Appendix F), works of the
   U.S. Government that are not subject to copyright in the United States.
 
+## `tests/test_core_ciphers_des.py`
+
+- The DES and Triple DES examples of NIST FIPS 81 (Appendices B and C), NIST SP 800-20 (variable
+  plaintext and variable key known answer tests) and NIST SP 800-67 (three-key Triple DES example),
+  works of the U.S. Government that are not subject to copyright in the United States.
+
 ## `tests/_reference.py`
 
 - Plain implementations of ChaCha, Salsa20 and TEA written for the tests from the public algorithm

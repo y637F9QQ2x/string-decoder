@@ -59,17 +59,17 @@ All commands are under **Plugins > String Decoder** and in the context menu.
 | Decode all calls to this function... | function | Run *inside* the decryptor: for every call of it, takes the pointer argument (and optionally the length argument), reads the string and decodes it. |
 | Decode table lookups of this function... | function | Run inside an index-based decryptor such as `get_string(17)`: the constant index argument selects the entry of a string table. |
 | Re-run bound decoders | any | Decodes the calls of every decryptor decoded before again, with the same settings (stored in the database). |
-| Brute force\Brute-force selection... | selection | Searches the key of simple ciphers for the selected bytes. |
-| Brute force\Brute-force string at address... | address | The same for the string at an address (located with a string layout). |
-| Brute force\Brute-force strings passed to this function... | function | Searches one key that decodes all strings passed to the decryptor, ranked by their mean or lowest score. |
-| Results\Show last results | any | Shows the results of the last decode run of this binary again. |
-| Results\Export decoded strings... | any | Writes the last results (addresses, call sites, function, recipe, score, full text, output bytes) to JSON or, for a name ending in `.csv`, CSV. |
-| Results\Save decoded bytes to file... | any | Saves the full decoded bytes of one of the last results. |
-| Profiles\Save recipe as profile... | any | Stores a recipe, a score threshold and a description under a name (asks before replacing a profile with the same name). |
-| Profiles\Show profiles | any | Lists the saved profiles. |
-| Profiles\Delete profile... | any | Deletes a saved profile. |
-| Profiles\Import profiles... | any | Merges profiles from a JSON file into the saved ones (same-name profiles are replaced). |
-| Profiles\Export profiles... | any | Writes the saved profiles to a JSON file. |
+| Brute force > Brute-force selection... | selection | Searches the key of simple ciphers for the selected bytes. |
+| Brute force > Brute-force string at address... | address | The same for the string at an address (located with a string layout). |
+| Brute force > Brute-force strings passed to this function... | function | Searches one key that decodes all strings passed to the decryptor, ranked by their mean or lowest score. |
+| Results > Show last results | any | Shows the results of the last decode run of this binary again. |
+| Results > Export decoded strings... | any | Writes the last results (addresses, call sites, function, recipe, score, full text, output bytes) to JSON or, for a name ending in `.csv`, CSV. |
+| Results > Save decoded bytes to file... | any | Saves the full decoded bytes of one of the last results. |
+| Profiles > Save recipe as profile... | any | Stores a recipe, a score threshold and a description under a name (asks before replacing a profile with the same name). |
+| Profiles > Show profiles | any | Lists the saved profiles. |
+| Profiles > Delete profile... | any | Deletes a saved profile. |
+| Profiles > Import profiles... | any | Merges profiles from a JSON file into the saved ones (same-name profiles are replaced). |
+| Profiles > Export profiles... | any | Writes the saved profiles to a JSON file. |
 | List recipe steps | any | Shows every recipe step with its parameters. |
 | Clear decoder annotations... | any | After asking, removes the comment lines, highlights, tags, names and data types String Decoder added. Patched bytes stay patched (use Undo). |
 
@@ -126,26 +126,26 @@ characters, and CSV exports defuse cells that a spreadsheet would run as a formu
 
 ## Settings
 
-| Key | Default | Meaning |
-|---|---|---|
-| `string_decoder.defaultRecipe` | empty | Recipe pre-filled when the binary has no last-used recipe. |
-| `string_decoder.scoreThreshold` | 0.5 | Results scoring above this (0 to 1) are plausible. Profiles carry their own threshold. |
-| `string_decoder.stringLayout` | `cstring` | Default layout for strings located by address. |
-| `string_decoder.terminator` | `auto` | Default cut of the decoded output: `auto`, `none`, `nul` or `wnul`. |
-| `string_decoder.maxLength` | 4096 | Most bytes read for one string (1 to 1048576); also caps length arguments. |
-| `string_decoder.addComments` | true | Write comments. |
-| `string_decoder.commentLength` | 200 | Longest decoded text in a comment (16 to 4096). |
-| `string_decoder.onlyPlausible` | true | Default of the Annotate choice: plausible results only. |
-| `string_decoder.skipTruncated` | false | Do not annotate strings that had no terminator within the maximum length. |
-| `string_decoder.highlightCallSites` | false | Highlight decoded call sites in green. |
-| `string_decoder.addTags` | true | Tag decoded strings and call sites. |
-| `string_decoder.nameStrings` | false | Define `str_<text>` symbols and sized data variables. |
-| `string_decoder.inlineStrings` | true | Show decoded text in decompiled code (when turned off, the string recognizer is not registered at the next start). |
-| `string_decoder.patchBytes` | false | Overwrite encoded bytes with decoded bytes (asks first). |
-| `string_decoder.followWrappers` | true | Decode the calls of wrapper functions that pass their parameter on to the decryptor. |
-| `string_decoder.bruteForceFamilies` | `xor_single`, `add_sub`, `rol_byte`, `not`, `xor_index`, `xor_chain`, `xor_multi`, `xor_rol`, `rol_xor` | Families pre-filled in the brute-force dialogs. |
-| `string_decoder.bruteForceTop` | 10 | Number of brute-force candidates (1 to 100). |
-| `string_decoder.bruteForceMaxKeyLength` | 16 | Longest repeating key `xor_multi` tries (2 to 64). |
+| Key | Title | Default | Meaning |
+|---|---|---|---|
+| `string_decoder.defaultRecipe` | Default recipe | empty | Recipe pre-filled when the binary has no last-used recipe. |
+| `string_decoder.scoreThreshold` | Score threshold | 0.5 | Results scoring above this (0 to 1) are plausible. Profiles carry their own threshold. |
+| `string_decoder.stringLayout` | String layout | `cstring` | Default layout for strings located by address. |
+| `string_decoder.terminator` | Decoded terminator | `auto` | Default cut of the decoded output: `auto`, `none`, `nul` or `wnul`. |
+| `string_decoder.maxLength` | Maximum string length | 4096 | Most bytes read for one string (1 to 1048576); also caps length arguments. |
+| `string_decoder.addComments` | Add comments | true | Write comments. |
+| `string_decoder.commentLength` | Comment length | 200 | Longest decoded text in a comment (16 to 4096). |
+| `string_decoder.onlyPlausible` | Only annotate plausible results | true | Default of the Annotate choice: plausible results only. |
+| `string_decoder.skipTruncated` | Skip truncated strings | false | Do not annotate strings that had no terminator within the maximum length. |
+| `string_decoder.highlightCallSites` | Highlight call sites | false | Highlight decoded call sites in green. |
+| `string_decoder.addTags` | Add tags | true | Tag decoded strings and call sites. |
+| `string_decoder.nameStrings` | Name decoded strings | false | Define `str_<text>` symbols and sized data variables. |
+| `string_decoder.inlineStrings` | Show decoded strings in decompiled code | true | Show decoded text in decompiled code (when turned off, the string recognizer is not registered at the next start). |
+| `string_decoder.patchBytes` | Patch decoded bytes | false | Overwrite encoded bytes with decoded bytes (asks first). |
+| `string_decoder.followWrappers` | Follow wrapper functions | true | Decode the calls of wrapper functions that pass their parameter on to the decryptor. |
+| `string_decoder.bruteForceFamilies` | Brute-force families | `xor_single`, `add_sub`, `rol_byte`, `not`, `xor_index`, `xor_chain`, `xor_multi`, `xor_rol`, `rol_xor` | Families pre-filled in the brute-force dialogs. |
+| `string_decoder.bruteForceTop` | Brute-force results | 10 | Number of brute-force candidates (1 to 100). |
+| `string_decoder.bruteForceMaxKeyLength` | Brute-force maximum XOR key length | 16 | Longest repeating key `xor_multi` tries (2 to 64). |
 
 Invalid setting values are ignored with a warning in the log.
 
@@ -213,6 +213,8 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
 | `aes_cfb_decrypt` / `aes_cfb_encrypt` | `key`, `iv`, `segment=128` (8 or 128) | AES-CFB8 / CFB128, any length |
 | `aes_ofb` | `key`, `iv` | AES-OFB, any length |
 | `aes_ctr` | `key`, `nonce=hex:` (0..16 bytes), `counter=0`, `counter_endian=big` | AES-CTR, see below |
+| `des_ecb_decrypt` / `des_ecb_encrypt` | `key` (8, 16 or 24 bytes) | DES (8-byte key) or Triple DES (EDE; 16 bytes = two keys, 24 bytes = three keys) in ECB mode, whole 8-byte blocks, no padding |
+| `des_cbc_decrypt` / `des_cbc_encrypt` | `key`, `iv` (8 bytes) | DES or Triple DES in CBC mode, whole blocks, no padding |
 | `chacha20` | `key` (32 bytes), `nonce` (12, 8 or 24 bytes), `counter=0`, `rounds=20` | ChaCha20, XChaCha20 (24-byte nonce), ChaCha12/ChaCha8 |
 | `salsa20` | `key` (32 or 16 bytes), `nonce` (8 or 24 bytes), `counter=0`, `rounds=20` | Salsa20, XSalsa20 (24-byte nonce) |
 | `tea_decrypt` / `tea_encrypt` | `key` (16 bytes), `rounds=32`, `delta=0x9e3779b9`, `endian=big`, `mode=ecb`, `iv`, `tail=error` | TEA in ECB or CBC mode |
@@ -252,6 +254,10 @@ Details:
 * **Decompression** stops at 16 MiB of output per string, and LZMA decoders may use at most 256 MiB
   of memory (no decompression bombs). A run over many call sites or table entries keeps at most
   256 MiB of decoded output in all (see Limitations).
+* **DES / Triple DES**: the parity bits of the key bytes are ignored, as DES does. Windows CryptoAPI
+  `CALG_DES` and `CALG_3DES` keys use CBC mode with a zero IV and PKCS#5 padding by default, for
+  example `des_cbc_decrypt(key=cryptderivekey(sha1, "secret", 24, "3des"), iv=hex:0000000000000000) |
+  pkcs7_unpad(block_size=8)`.
 * Block modes do not pad or unpad by themselves; add `pkcs7_unpad` after a decryption that needs it.
 
 Most steps have an inverse (for example `aes_cbc_decrypt` and `aes_cbc_encrypt`), which the tests
@@ -499,7 +505,8 @@ dialogs say that the saved profiles could not be read and continue with the reci
   so reports always show the score and the brute force lists several candidates.
 * Pipeline data is limited to 16 MiB, recipes to 32 steps and 65536 characters, a selection read
   to 16 MiB and one string to 1 MiB; call-site decoding handles at most 100,000 call sites (also
-  through wrappers), string tables at most 100,000 entries (blobs of 1 MiB; a larger table selection
+  through wrappers; when there are more, the report says so and the calls Binary Ninja lists first
+  are decoded), string tables at most 100,000 entries (blobs of 1 MiB; a larger table selection
   is decoded up to its first 1 MiB, and the report says so), Base58/Base62 64 KiB, and brute force
   1 MiB of input and 16 MiB of output of the recipe before the searched step. One run of the
   call-site, table lookup, table selection or re-run commands keeps at most 256 MiB of encoded
@@ -509,8 +516,11 @@ dialogs say that the saved profiles could not be read and continue with the reci
   results; later ones keep a preview.
 * The ciphers are pure Python. Measured with CPython 3.14 on the development machine, AES,
   ChaCha20 and TEA/XTEA run at roughly 0.5 to 1 MiB/s, RC4 at about 11 MiB/s and the example DSL
-  program at about 2.5 MiB/s; XOR and Base64 are much faster. A brute force of the default families
-  takes about 0.05 to 0.3 seconds for a short string, `xor_multi` about 0.1 to 1 second (a few
+  program at about 2.5 MiB/s; XOR and Base64 are much faster. AES-CFB8 (`segment=8`) runs one AES
+  block per byte and is therefore about 10 to 16 times slower than the other AES modes (about
+  30 KiB/s, so a 16 MiB input takes several minutes; such a run can be cancelled from the task
+  bar). DES runs at about 0.3 MiB/s and Triple DES at about 0.15 MiB/s. A brute force of the
+  default families takes about 0.05 to 0.3 seconds for a short string, `xor_multi` about 0.1 to 1 second (a few
   seconds for the strings of 20 calls scored together); `xor_add`, `add_xor` and `xor_rolling` take
   seconds.
 * Malformed input (encoded text, recipes, programs, profiles, string layouts, tables) raises the
@@ -534,7 +544,8 @@ python -m coverage report
 The tests include:
 
 * known answers from two kinds of source only: the AES examples of NIST FIPS-197 (Appendices A to C)
-  and SP 800-38A (CBC, CFB8, CFB128, OFB and CTR), works of the U.S. Government in the public domain;
+  and SP 800-38A (CBC, CFB8, CFB128, OFB and CTR) and the DES and Triple DES examples of FIPS 81,
+  SP 800-20 and SP 800-67, works of the U.S. Government in the public domain;
   and `tests/data/vectors.json`, generated by `tools/make_test_vectors.py` from inputs chosen for this
   repository with independent implementations - PyCryptodome (RC4, AES-CTR/CFB/OFB, ChaCha20,
   XChaCha20, HChaCha20, Salsa20), PyNaCl/libsodium (XSalsa20), the `xtea` and `xxtea` packages,
@@ -651,8 +662,8 @@ decoding of decryptor call-site arguments and of encrypted string tables, and ke
 further families, among them repeating multi-byte XOR keys.
 
 The ciphers, encodings and formats follow their public specifications and documentation: AES (NIST
-FIPS-197 and SP 800-38A); ChaCha20 (RFC 8439, by Y. Nir and A. Langley) and XChaCha20
-(draft-irtf-cfrg-xchacha, by S. Arciszewski); Salsa20, XSalsa20 and the original ChaCha
+FIPS-197 and SP 800-38A); DES (FIPS 46-3 and FIPS 81) and Triple DES (NIST SP 800-67); ChaCha20
+(RFC 8439, by Y. Nir and A. Langley) and XChaCha20 (draft-irtf-cfrg-xchacha, by S. Arciszewski); Salsa20, XSalsa20 and the original ChaCha
 (D. J. Bernstein); TEA, XTEA and XXTEA (D. Wheeler and R. Needham); RC4 (the published ARCFOUR
 algorithm); Base64 and Base32 (RFC 4648); Base85 (RFC 1924) and Ascii85 through Python's own
 `base64` module; Z85 (ZeroMQ RFC 32); the Base58 alphabets of Bitcoin, Flickr and Ripple; PBKDF2

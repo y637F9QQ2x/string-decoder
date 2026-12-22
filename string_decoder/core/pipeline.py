@@ -182,6 +182,9 @@ def _run_dsl(data: bytes, program: Program, key: bytes = b"", *,
 
 _AES_KEY = ParamSpec("key", "bytes", sizes=(16, 24, 32), doc="AES key (16, 24 or 32 bytes)")
 _IV = ParamSpec("iv", "bytes", sizes=(16,), doc="16-byte IV")
+_DES_KEY = ParamSpec("key", "bytes", sizes=(8, 16, 24),
+                     doc="8-byte DES key, or 16 / 24 bytes for two- / three-key Triple DES")
+_DES_IV = ParamSpec("iv", "bytes", sizes=(8,), doc="8-byte IV")
 _TEA_KEY = ParamSpec("key", "bytes", sizes=(16,), doc="16-byte key")
 _ROUNDS = ParamSpec("rounds", "int", ciphers.DEFAULT_ROUNDS, 1, ciphers.MAX_ROUNDS, doc="cycles")
 _DELTA = ParamSpec("delta", "int", ciphers.TEA_DELTA, 0, ciphers.MASK32, hex=True, doc="key schedule constant")
@@ -308,6 +311,14 @@ _SPECS: Tuple[StepSpec, ...] = (
     StepSpec("aes_cfb_encrypt", ciphers.aes_cfb_encrypt, (_AES_KEY, _IV, _SEGMENT),
              "AES-CFB encryption (CFB8 or CFB128)", _inverse_to("aes_cfb_decrypt"), alignment=1),
     StepSpec("aes_ofb", ciphers.aes_ofb, (_AES_KEY, _IV), "AES-OFB", _inverse_to("aes_ofb"), alignment=1),
+    StepSpec("des_ecb_decrypt", ciphers.des_ecb_decrypt, (_DES_KEY,), "DES / Triple DES ECB decryption",
+             _inverse_to("des_ecb_encrypt"), alignment=8),
+    StepSpec("des_ecb_encrypt", ciphers.des_ecb_encrypt, (_DES_KEY,), "DES / Triple DES ECB encryption",
+             _inverse_to("des_ecb_decrypt"), alignment=8),
+    StepSpec("des_cbc_decrypt", ciphers.des_cbc_decrypt, (_DES_KEY, _DES_IV), "DES / Triple DES CBC decryption",
+             _inverse_to("des_cbc_encrypt"), alignment=8),
+    StepSpec("des_cbc_encrypt", ciphers.des_cbc_encrypt, (_DES_KEY, _DES_IV), "DES / Triple DES CBC encryption",
+             _inverse_to("des_cbc_decrypt"), alignment=8),
     StepSpec("salsa20", ciphers.salsa20,
              (ParamSpec("key", "bytes", sizes=(32, 16), doc="32-byte (or 16-byte with an 8-byte nonce) key"),
               ParamSpec("nonce", "bytes", sizes=(8, 24), doc="8-byte (Salsa20) or 24-byte (XSalsa20) nonce"),

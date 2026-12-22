@@ -231,3 +231,41 @@ def test_no_personal_or_machine_paths_in_shipped_files():
                 for pattern in (drive, home):
                     found = pattern.search(text)
                     assert found is None, (path, found and found.group(0))
+
+
+INSTALL_TEXT = "Install via the Extension Manager (Plugins > Manage Extensions)."
+
+
+def test_gitattributes_normalises_line_endings():
+    with open(os.path.join(ROOT, ".gitattributes"), "rb") as handle:
+        assert handle.read() == b"* text=auto eol=lf\n"
+
+
+def test_install_instructions_are_the_suite_text(manifest):
+    assert manifest["installinstructions"] == {platform: INSTALL_TEXT for platform in ("Darwin", "Linux", "Windows")}
+
+
+def test_manifest_file_format():
+    with open(os.path.join(ROOT, "plugin.json"), "rb") as handle:
+        raw = handle.read()
+    assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+    assert raw.startswith(b"{\n  \"") and raw.endswith(b"}\n") and not raw.endswith(b"\n\n")
+    # UTF-8, 2-space indent, non-ASCII characters kept as they are, one trailing newline
+    text = raw.decode("utf-8")
+    assert text == json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n"
+
+
+def test_readme_settings_show_titles_and_commands_show_menu_paths():
+    from string_decoder import plugin
+
+    readme = _read("README.md")
+    settings = readme.split("\n## Settings\n", 1)[1].split("\n## ", 1)[0]
+    assert "| Key | Title | Default | Meaning |" in settings
+    for key, props in plugin.SETTINGS:
+        assert f"| `{key}` | {props['title']} |" in settings, key
+    commands = readme.split("\n## Commands\n", 1)[1].split("\n### ", 1)[0]
+    assert "Plugins > String Decoder" in commands
+    for _, name, _, _, _ in plugin.COMMANDS:
+        assert name.startswith(plugin.MENU), name
+        assert f"| {name[len(plugin.MENU):].replace(chr(92), ' > ')} |" in commands, name
+    assert "\\" not in commands.split("| Command |", 1)[1].split("\n\n", 1)[0]

@@ -985,11 +985,18 @@ def _call_fields(form: _Form, bv: Any, config: Config) -> None:
     form.add("wrappers", CheckboxField("Follow wrapper functions that pass their parameter on", config.follow_wrappers))
 
 
-def _call_count(bv: Any, func: Any) -> int:
+def _call_count(bv: Any, func: Any) -> str:
+    """The number of calls of ``func`` for a dialog title ("at least N" past a small limit).
+
+    The dialog opens on the UI thread, so only a bounded number of callers is
+    read (:data:`adapter.MAX_COUNTED_CALL_SITES`); the full walk of every
+    caller, thunk and wrapper runs in the background task.
+    """
     try:
-        return len(adapter.call_sites(bv, func))
+        count, more = adapter.count_call_sites(bv, func, adapter.MAX_COUNTED_CALL_SITES)
     except Exception:  # pragma: no cover - defensive: analysis backend failure
-        return 0
+        return "0"
+    return f"at least {count}" if more else str(count)
 
 
 def _binding(selection: Selection, options: adapter.CallOptions, source: adapter.StringSource, terminator: str,
@@ -1156,9 +1163,9 @@ def cmd_decode_table_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
 
 
 def _budget_notes(budget: adapter._OutputBudget) -> List[str]:
-    """The report note of a run whose decoded output reached the per-run limit (none otherwise)."""
+    """The report notes of the limits a run reached: call sites left out, decoded output (none otherwise)."""
     note = budget.note()
-    return [note] if note else []
+    return list(budget.limit_notes) + ([note] if note else [])
 
 
 def _binding_run(bv: Any, task: DecoderTask, start: int, binding: Dict[str, Any],
@@ -1555,9 +1562,10 @@ def cmd_brute_force_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
 
     def samples(task: DecoderTask) -> Tuple[List[bytes], Optional[int], List[str]]:
         stats: Dict[str, int] = {}
+        limits: List[str] = []
         strings, total = adapter.call_site_strings(bv, func, call_options, source,
                                                    should_cancel=lambda: task.cancelled, max_strings=MAX_SAMPLES,
-                                                   max_bytes=BRUTE_FORCE_MAX_INPUT, stats=stats)
+                                                   max_bytes=BRUTE_FORCE_MAX_INPUT, stats=stats, notes=limits)
         read = stats.get("read", total)
         if read < total and not task.cancelled:
             # reading stopped at the sample limits: the count covers only the calls read
@@ -1565,6 +1573,7 @@ def cmd_brute_force_calls(bv: Any, func: Any) -> Optional[DecoderTask]:
                      "(reading stopped at the sample limits)."]
         else:
             notes = [f"{len(strings)} distinct string(s) from {total} call(s)."]
+        notes += limits
         budget = 0
         kept: List[bytes] = []
         for item in strings:

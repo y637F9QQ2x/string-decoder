@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -48,6 +49,7 @@ __all__ = [
     "STATE_VERSION",
     "MAX_READ_BYTES",
     "MAX_CALL_SITES",
+    "MAX_COUNTED_CALL_SITES",
     "MAX_RUN_OUTPUT_BYTES",
     "StringSource",
     "CallOptions",
@@ -68,6 +70,7 @@ __all__ = [
     "decode_at",
     "decode_selection_table",
     "call_sites",
+    "count_call_sites",
     "argument_info",
     "argument_value",
     "stack_bytes",
@@ -106,6 +109,8 @@ PROFILES_DIRECTORY = "string-decoder"
 PROFILES_FILE = "profiles.json"
 MAX_READ_BYTES = 16 * 1024 * 1024
 MAX_CALL_SITES = 100_000
+#: Most callers read to count the calls shown in a dialog title (on the UI thread); beyond it "at least N".
+MAX_COUNTED_CALL_SITES = 1000
 MAX_RECORDED = 500_000
 MAX_STORED_RESULTS = 20_000
 MAX_STORED_OUTPUT = 64 * 1024
@@ -232,6 +237,8 @@ class _OutputBudget:
         self.limit = MAX_RUN_OUTPUT_BYTES
         self.used = 0
         self.exhausted = False
+        #: report notes of other limits the run reached (more call sites than are decoded)
+        self.limit_notes: List[str] = []
         # by id(); holding the outcome keeps its id from being reused by a later one
         self._kept: Dict[int, DecodeOutcome] = {}
 
@@ -621,24 +628,35 @@ def _is_thunk(func: Any) -> bool:
         return False
 
 
-def call_sites(bv: Any, func: Any, follow_thunks: bool = True) -> List[CallSite]:
-    """Calls of ``func``, sorted by address (at most :data:`MAX_CALL_SITES`).
+def _add_note(notes: Optional[List[str]], note: str) -> None:
+    """Append ``note`` to the report notes ``notes`` (when given) unless it is already there."""
+    if notes is not None and note not in notes:
+        notes.append(note)
 
-    With ``follow_thunks`` a caller that is a thunk (a function that only jumps
-    to ``func``) is replaced by the callers of the thunk, recursively.
+
+def _walk_call_sites(bv: Any, func: Any, follow_thunks: bool, limit: int,
+                     max_refs: Optional[int] = None) -> Tuple[Dict[int, CallSite], bool]:
+    """``(calls of func by address, truncated)``: at most ``limit`` calls and, with ``max_refs``, that many references.
+
+    ``truncated`` is True only when more calls (or references) exist than were
+    kept: exactly ``limit`` calls are not a truncation.
     """
     sites: Dict[int, CallSite] = {}
     pending: List[Tuple[int, str, int]] = [(func.start, "", 0)]
     visited: Set[int] = set()
+    seen = 0
     while pending:
         target, via, depth = pending.pop(0)
         if target in visited:
             continue
         visited.add(target)
         try:
-            refs = list(bv.get_callers(target))
+            callers = bv.get_callers(target)
+            # bounded reads: one reference more than the budget shows that there are more
+            refs = list(callers if max_refs is None else itertools.islice(callers, max_refs - seen + 1))
         except Exception:  # pragma: no cover - defensive: analysis backend failure
             refs = []
+        seen += len(refs)
         for ref in refs:
             caller = getattr(ref, "function", None)
             address = getattr(ref, "address", None)
@@ -647,11 +665,42 @@ def call_sites(bv: Any, func: Any, follow_thunks: bool = True) -> List[CallSite]
             if follow_thunks and depth < MAX_THUNK_DEPTH and _is_thunk(caller) and caller.start != func.start:
                 pending.append((caller.start, f"{via}thunk {_name(caller)}; ", depth + 1))
                 continue
+            if address not in sites and len(sites) >= limit:
+                return sites, True
             sites.setdefault(address, CallSite(caller, address, None, via.rstrip("; ")))
-            if len(sites) >= MAX_CALL_SITES:
-                log("warn", f"more than {MAX_CALL_SITES} call sites; only the first are decoded")
-                return [sites[key] for key in sorted(sites)]
+        if max_refs is not None and seen > max_refs:
+            return sites, True
+    return sites, False
+
+
+def call_sites(bv: Any, func: Any, follow_thunks: bool = True, *,
+               notes: Optional[List[str]] = None) -> List[CallSite]:
+    """Calls of ``func``, sorted by address (at most :data:`MAX_CALL_SITES`).
+
+    With ``follow_thunks`` a caller that is a thunk (a function that only jumps
+    to ``func``) is replaced by the callers of the thunk, recursively.  When
+    there are more calls than the limit, the calls found first (in the order
+    Binary Ninja lists the callers) are kept, a warning is logged and, when
+    ``notes`` is given, a report note is added to it.
+    """
+    sites, truncated = _walk_call_sites(bv, func, follow_thunks, MAX_CALL_SITES)
+    if truncated:
+        log("warn", f"more than {MAX_CALL_SITES} call sites of {_name(func)}; only {MAX_CALL_SITES} of them "
+                    "(the first Binary Ninja lists) are decoded")
+        _add_note(notes, f"{_name(func)} has more than {MAX_CALL_SITES} call sites (at least {MAX_CALL_SITES + 1}); "
+                         f"only {MAX_CALL_SITES} of them were decoded (the call-site limit).")
     return [sites[address] for address in sorted(sites)]
+
+
+def count_call_sites(bv: Any, func: Any, limit: int = MAX_COUNTED_CALL_SITES) -> Tuple[int, bool]:
+    """``(number of direct and thunk calls of func, more)`` for a dialog title, reading at most about ``limit`` callers.
+
+    ``more`` is True when the count stopped at the limit: the number is then
+    a lower bound.  Unlike :func:`call_sites` this does not read every caller,
+    so it is cheap enough to run on the UI thread.
+    """
+    sites, more = _walk_call_sites(bv, func, True, limit, limit)
+    return len(sites), more
 
 
 def _address_mask(bv: Any) -> int:
@@ -773,24 +822,30 @@ class _Poll:
 
 def _expand_wrappers(bv: Any, sites: List[CallSite], pointer_index: int, mask: int, depth: int = 0, *,
                      memo: Optional[Dict[int, List[CallSite]]] = None,
-                     should_cancel: Optional[ShouldCancel] = None) -> List[CallSite]:
+                     should_cancel: Optional[ShouldCancel] = None,
+                     notes: Optional[List[str]] = None) -> List[CallSite]:
     """Replace calls inside wrapper functions (that pass their own parameter on) by the calls of the wrappers.
 
     The calls of each wrapper are looked up once (``memo``, keyed by the
     wrapper's start).  At most :data:`MAX_CALL_SITES` calls are returned (a
-    warning is logged when there are more); when ``should_cancel`` returns
-    True the calls expanded so far are returned.
+    warning is logged and, when ``notes`` is given, a report note added when
+    there are more); when ``should_cancel`` returns True the calls expanded so
+    far are returned.
     """
     expanded, status = _expand(bv, sites, pointer_index, mask, depth, MAX_CALL_SITES,
-                               {} if memo is None else memo, should_cancel)
+                               {} if memo is None else memo, should_cancel, notes)
     if status == _TRUNCATED:
-        log("warn", f"more than {MAX_CALL_SITES} call sites through wrappers; only the first are decoded")
+        log("warn", f"more than {MAX_CALL_SITES} call sites through wrappers; only {MAX_CALL_SITES} of them "
+                    "(the first expanded) are decoded")
+        _add_note(notes, f"There are more than {MAX_CALL_SITES} call sites through wrappers (at least "
+                         f"{MAX_CALL_SITES + 1}); only {MAX_CALL_SITES} of them were decoded (the call-site limit).")
     expanded.sort(key=lambda item: item.address)
     return expanded
 
 
 def _expand(bv: Any, sites: Sequence[CallSite], pointer_index: int, mask: int, depth: int, limit: int,
-            memo: Dict[int, List[CallSite]], should_cancel: Optional[ShouldCancel]) -> Tuple[List[CallSite], int]:
+            memo: Dict[int, List[CallSite]], should_cancel: Optional[ShouldCancel],
+            notes: Optional[List[str]] = None) -> Tuple[List[CallSite], int]:
     """``(at most limit expanded calls, _EXPANDED / _TRUNCATED / _CANCELLED)`` (unsorted).
 
     ``should_cancel`` is polled before the calls of a wrapper are expanded
@@ -810,7 +865,7 @@ def _expand(bv: Any, sites: Sequence[CallSite], pointer_index: int, mask: int, d
             continue
         key = getattr(site.function, "start", id(site.function))
         if key not in memo:
-            memo[key] = call_sites(bv, site.function)
+            memo[key] = call_sites(bv, site.function, notes=notes)
         outer = memo[key]
         if not outer:
             expanded.append(site)
@@ -820,7 +875,7 @@ def _expand(bv: Any, sites: Sequence[CallSite], pointer_index: int, mask: int, d
         wrapped = [CallSite(item.function, item.address, site,
                             "; ".join(part for part in (item.via, f"wrapper {_name(site.function)}") if part))
                    for item in outer[:room + 1]]
-        inner, status = _expand(bv, wrapped, pointer_index, mask, depth + 1, room, memo, should_cancel)
+        inner, status = _expand(bv, wrapped, pointer_index, mask, depth + 1, room, memo, should_cancel, notes)
         expanded.extend(inner)
         if status != _EXPANDED:
             return expanded, status
@@ -1068,10 +1123,11 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
     if budget is None:
         budget = _OutputBudget()
     mask = _address_mask(bv)
-    sites = call_sites(bv, func, options.follow_thunks)
+    sites = call_sites(bv, func, options.follow_thunks, notes=budget.limit_notes)
     if options.follow_wrappers:
         poll = _Poll(should_cancel) if should_cancel is not None else None
-        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=poll)
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=poll,
+                                 notes=budget.limit_notes)
         if poll is not None and poll.cancelled:
             return [], True
     results: List[Decoded] = []
@@ -1127,7 +1183,7 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
     if budget is None:
         budget = _OutputBudget()
     mask = _address_mask(bv)
-    sites = call_sites(bv, func, follow_thunks)
+    sites = call_sites(bv, func, follow_thunks, notes=budget.limit_notes)
     results: List[Decoded] = []
     # split lazily (only as far as the largest index looked up) and kept for every site
     blob: Optional[TerminatedSplitter] = None
@@ -1196,7 +1252,8 @@ def decode_table_calls(bv: Any, func: Any, pipeline: TransformPipeline, table: T
 def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSource, *,
                       should_cancel: Optional[ShouldCancel] = None, max_strings: Optional[int] = None,
                       max_bytes: Optional[int] = None,
-                      stats: Optional[Dict[str, int]] = None) -> Tuple[List[bytes], int]:
+                      stats: Optional[Dict[str, int]] = None,
+                      notes: Optional[List[str]] = None) -> Tuple[List[bytes], int]:
     """The encoded strings passed to every call of ``func`` (for joint brute force) and the number of calls.
 
     ``should_cancel`` is polled before every call; when it returns True the
@@ -1205,12 +1262,14 @@ def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSo
     (the last string read shows the caller that the limit was reached), so
     memory stays bounded however many calls there are.  ``stats``, when
     given, receives ``read``: the number of calls examined before reading
-    stopped (the number of calls when it ran to the end).
+    stopped (the number of calls when it ran to the end).  ``notes``, when
+    given, receives a report note when there were more calls than
+    :data:`MAX_CALL_SITES`.
     """
     mask = _address_mask(bv)
-    sites = call_sites(bv, func, options.follow_thunks)
+    sites = call_sites(bv, func, options.follow_thunks, notes=notes)
     if options.follow_wrappers:
-        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=should_cancel)
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=should_cancel, notes=notes)
     strings: List[bytes] = []
     seen: Set[bytes] = set()
     collected = 0
@@ -1609,7 +1668,9 @@ def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = A
                 except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
                     applied.failures.append(f"could not store the annotation record: {exc}")
         if options.inline_strings and decoded:
-            _store_decoded(bv, decoded)
+            problem = _store_decoded(bv, decoded)
+            if problem is not None:
+                applied.failures.append(problem)
     _store_results(bv, results, applied.statuses)
     if options.inline_strings and decoded:
         _reanalyze(bv, reanalyze, decoded)
@@ -1754,20 +1815,24 @@ def _parse_decoded(stored: Any) -> Dict[int, Tuple[str, int]]:
     return decoded
 
 
-def _store_decoded(bv: Any, entries: Mapping[int, Tuple[str, int]]) -> None:
+def _store_decoded(bv: Any, entries: Mapping[int, Tuple[str, int]]) -> Optional[str]:
+    """Record ``entries`` for the inline string recognizer; returns a problem to report when they were not stored."""
     with _STATE_LOCK:
         current = dict(_parse_decoded(_load_state(bv, DECODED_KEY)))
         current.update(entries)
         if len(current) > MAX_RECORDED:
-            log("warn", f"more than {MAX_RECORDED} decoded strings: no more are shown in decompiled code")
-            return
+            problem = (f"more than {MAX_RECORDED} decoded strings in this binary: the {len(entries)} string(s) "
+                       "decoded by this run are not shown in decompiled code")
+            log("warn", problem)
+            return problem
         try:
             _store_state(bv, DECODED_KEY,
                          {f"{address:x}": [text, length] for address, (text, length) in current.items()})
         except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
             log("warn", f"could not store the decoded strings: {exc}")
-            return
+            return f"could not store the decoded strings: {exc}"
         _cache_decoded(_view_key(bv), current)
+    return None
 
 
 def _forget_decoded(bv: Any) -> None:
