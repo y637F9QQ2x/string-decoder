@@ -202,6 +202,26 @@ def test_decode_calls_input_validation(plugin_env):
     assert len(logged("error")) == 5
 
 
+def test_single_string_decodes_can_be_cancelled(plugin_env):
+    # the Cancel button of a slow single decode (pure-Python AES here) stops the decode itself
+    bv = make_view()
+    aes = "aes_ecb_decrypt(key=hex:" + "00" * 16 + ")"
+    bn.BackgroundTaskThread.auto_cancel_after = 1  # cancelled once the task reports that it is decoding
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": aes})
+    task = plugin_env.cmd_decode_selection(bv, BASE, 16 * 32)
+    assert task.cancelled and task.outcome[0].outcome.error == "step 1 (aes_ecb_decrypt): cancelled"
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": aes, "Fixed length / max length": 64})
+    task = plugin_env.cmd_decode_at(bv, BASE)
+    assert task.cancelled and task.outcome[0].outcome.error == "step 1 (aes_ecb_decrypt): cancelled"
+    assert bv.comments == {}
+    bn.BackgroundTaskThread.auto_cancel_after = None
+    bn.queue_response("form", {"Recipe (ignored when a profile is chosen)": aes})
+    assert plugin_env.cmd_decode_selection(bv, BASE, 16 * 32).outcome[0].outcome.error is None
+    # results left out of the annotation by a cancel are counted in the report summary
+    applied = A.ApplyResult(cancelled=3)
+    assert "Cancelled: 3 result(s) were not annotated." in P._summary(applied, A.ApplyOptions(), 0.5)
+
+
 def test_decode_calls_cancellation_and_no_callers(plugin_env):
     bv, decryptor, caller = make_calls()
     bn.BackgroundTaskThread.auto_cancel_after = 1

@@ -78,7 +78,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from string_decoder import __version__
 
-    assert manifest["version"] == "1.0.3" == __version__
+    assert manifest["version"] == "1.0.4" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -180,6 +180,24 @@ def test_readme_license_section_and_third_party_notices():
     assert "Vector35/sample_plugin" in notices and "Permission is hereby granted, free of charge" in notices
     release = _read(os.path.join(".github", "workflows", "release.yml"))
     assert "Vector35/plugin_actions@v1" in release and release.startswith("# Cut a new release of this Binary Ninja plugin.")
+
+
+def test_ci_matrix_is_linux_and_windows_on_python_3_10_to_3_13():
+    ci = _read(os.path.join(".github", "workflows", "ci.yml"))
+    assert "macos" not in ci.lower()  # macOS runners are scarce: a cancelled job fails the whole run
+    oses = re.findall(r"^\s*os:\s*\[(.*)\]\s*$", ci, re.MULTILINE)
+    assert len(oses) == 1 and [item.strip() for item in oses[0].split(",")] == ["ubuntu-latest", "windows-latest"]
+    versions = re.findall(r"^\s*python-version:\s*\[(.*)\]\s*$", ci, re.MULTILINE)
+    assert len(versions) == 1
+    assert [item.strip() for item in versions[0].split(",")] == ['"3.10"', '"3.11"', '"3.12"', '"3.13"']
+    assert "fail-fast: false" in ci and "runs-on: ${{ matrix.os }}" in ci
+    assert "python-version: ${{ matrix.python-version }}" in ci
+    assert 'run: python -m pip install pytest "coverage[toml]"' in ci
+    assert "run: python -m coverage run -m pytest tests/ -v" in ci
+    assert "run: python -m coverage report" in ci
+    # the README describes the same matrix
+    readme = " ".join(_read("README.md").split())
+    assert "(CPython 3.10 to 3.13 on Linux and Windows)" in readme and "macos" not in readme.lower()
 
 
 def test_test_data_provenance():

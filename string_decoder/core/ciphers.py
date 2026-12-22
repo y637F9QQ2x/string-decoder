@@ -24,9 +24,9 @@ from __future__ import annotations
 import base64
 import binascii
 from types import MappingProxyType
-from typing import Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
-from .errors import CipherError, ParseError
+from .errors import CipherError, DecodeCancelled, ParseError
 
 __all__ = (
     "BytesLike",
@@ -169,6 +169,32 @@ def _repeat(pattern: bytes, size: int) -> bytes:
 def _whole_blocks(data: bytes, size: int, what: str) -> None:
     if len(data) % size:
         raise CipherError(f"{what} needs a multiple of {size} bytes, got {len(data)}")
+
+
+ShouldCancel = Optional[Callable[[], bool]]
+# loop iterations between two cancellation polls: a few milliseconds of work for the slow ciphers
+_POLL_EVERY = 1024
+_POLL_EVERY_CHEAP = 65536  # for loops of cheap iterations (RC4 and XXTEA steps)
+
+
+def _polled(items: Iterable[Any], should_cancel: ShouldCancel, every: int = _POLL_EVERY) -> Iterable[Any]:
+    """``items``; with ``should_cancel``, it is polled before item 0, ``every``, ``2 * every`` and so on.
+
+    A True answer raises :class:`~.errors.DecodeCancelled`, so that a slow
+    cipher on a big input stops soon after cancellation is requested.
+    """
+    if should_cancel is None:
+        return items
+    if not callable(should_cancel):
+        raise CipherError("should_cancel must be a callable or None")
+    return _polling(items, should_cancel, every)
+
+
+def _polling(items: Iterable[Any], should_cancel: Callable[[], bool], every: int) -> Iterator[Any]:
+    for index, item in enumerate(items):
+        if not index % every and should_cancel():
+            raise DecodeCancelled("cancelled")
+        yield item
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +340,7 @@ def slice_bytes(data: BytesLike, start: int = 0, end: Optional[int] = None) -> b
 # RC4
 # ---------------------------------------------------------------------------
 
-def rc4(data: BytesLike, key: BytesLike, drop: int = 0) -> bytes:
+def rc4(data: BytesLike, key: BytesLike, drop: int = 0, *, should_cancel: ShouldCancel = None) -> bytes:
     """RC4 (the published ARCFOUR key schedule and generator); ``drop`` discards that many keystream bytes first."""
     data = as_bytes(data)
     key = _key(key, "key", max_len=256)
@@ -333,7 +359,7 @@ def rc4(data: BytesLike, key: BytesLike, drop: int = 0) -> bytes:
         j = (j + state[i]) & 0xFF
         state[i], state[j] = state[j], state[i]
     stream = bytearray(len(data))
-    for index in range(len(data)):
+    for index in _polled(range(len(data)), should_cancel, _POLL_EVERY_CHEAP):
         i = (i + 1) & 0xFF
         j = (j + state[i]) & 0xFF
         si = state[j]
@@ -487,50 +513,50 @@ def _blocks(data: bytes) -> List[bytes]:
     return [data[offset:offset + 16] for offset in range(0, len(data), 16)]
 
 
-def aes_ecb_encrypt(data: BytesLike, key: BytesLike) -> bytes:
+def aes_ecb_encrypt(data: BytesLike, key: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
     """AES-ECB encryption (no padding; the length must be a multiple of 16)."""
     data = as_bytes(data)
     round_keys = aes_expand_key(key)
     _whole_blocks(data, 16, "AES-ECB")
-    return b"".join(_encrypt_block(block, round_keys) for block in _blocks(data))
+    return b"".join(_encrypt_block(block, round_keys) for block in _polled(_blocks(data), should_cancel))
 
 
-def aes_ecb_decrypt(data: BytesLike, key: BytesLike) -> bytes:
+def aes_ecb_decrypt(data: BytesLike, key: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
     """AES-ECB decryption (no unpadding; the length must be a multiple of 16)."""
     data = as_bytes(data)
     round_keys = aes_expand_key(key)
     _whole_blocks(data, 16, "AES-ECB")
-    return b"".join(_decrypt_block(block, round_keys) for block in _blocks(data))
+    return b"".join(_decrypt_block(block, round_keys) for block in _polled(_blocks(data), should_cancel))
 
 
-def aes_cbc_encrypt(data: BytesLike, key: BytesLike, iv: BytesLike) -> bytes:
+def aes_cbc_encrypt(data: BytesLike, key: BytesLike, iv: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
     """AES-CBC encryption (no padding; the length must be a multiple of 16)."""
     data = as_bytes(data)
     round_keys = aes_expand_key(key)
     previous = _key(iv, "IV", (16,))
     _whole_blocks(data, 16, "AES-CBC")
     out = []
-    for block in _blocks(data):
+    for block in _polled(_blocks(data), should_cancel):
         previous = _encrypt_block(_xor(block, previous), round_keys)
         out.append(previous)
     return b"".join(out)
 
 
-def aes_cbc_decrypt(data: BytesLike, key: BytesLike, iv: BytesLike) -> bytes:
+def aes_cbc_decrypt(data: BytesLike, key: BytesLike, iv: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
     """AES-CBC decryption (no unpadding; the length must be a multiple of 16)."""
     data = as_bytes(data)
     round_keys = aes_expand_key(key)
     previous = _key(iv, "IV", (16,))
     _whole_blocks(data, 16, "AES-CBC")
     out = []
-    for block in _blocks(data):
+    for block in _polled(_blocks(data), should_cancel):
         out.append(_xor(_decrypt_block(block, round_keys), previous))
         previous = block
     return b"".join(out)
 
 
 def aes_ctr(data: BytesLike, key: BytesLike, nonce: BytesLike = b"", counter: int = 0,
-            counter_endian: str = "big") -> bytes:
+            counter_endian: str = "big", *, should_cancel: ShouldCancel = None) -> bytes:
     """AES-CTR (encryption and decryption are the same operation).
 
     Counter block ``j`` is ``nonce || (counter + j)`` with the counter encoded
@@ -554,12 +580,13 @@ def aes_ctr(data: BytesLike, key: BytesLike, nonce: BytesLike = b"", counter: in
     modulus = 1 << (8 * width)
     stream = b"".join(
         _encrypt_block(prefix + ((start + index) % modulus).to_bytes(width, endian), round_keys)  # type: ignore[arg-type]
-        for index in range((len(data) + 15) // 16)
+        for index in _polled(range((len(data) + 15) // 16), should_cancel)
     )
     return _xor(data, stream)
 
 
-def _cfb(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int, decrypt: bool) -> bytes:
+def _cfb(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int, decrypt: bool,
+         should_cancel: ShouldCancel) -> bytes:
     data = as_bytes(data)
     round_keys = aes_expand_key(key)
     register = _key(iv, "IV", (16,))
@@ -568,37 +595,39 @@ def _cfb(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int, decrypt: 
         raise CipherError(f"segment must be 8 or 128 bits, got {segment}")
     if segment == 128:
         out = []
-        for offset in range(0, len(data), 16):
+        for offset in _polled(range(0, len(data), 16), should_cancel):
             chunk = data[offset:offset + 16]
             result = _xor(chunk, _encrypt_block(register, round_keys))
             out.append(result)
             register = chunk if decrypt else result
         return b"".join(out)
     result = bytearray(len(data))
-    for index, value in enumerate(data):
+    for index, value in _polled(enumerate(data), should_cancel):
         produced = value ^ _encrypt_block(register, round_keys)[0]
         result[index] = produced
         register = register[1:] + bytes((value if decrypt else produced,))
     return bytes(result)
 
 
-def aes_cfb_encrypt(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int = 128) -> bytes:
+def aes_cfb_encrypt(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int = 128, *,
+                    should_cancel: ShouldCancel = None) -> bytes:
     """AES-CFB encryption with 8-bit (CFB8) or 128-bit (CFB128) segments; any length."""
-    return _cfb(data, key, iv, segment, False)
+    return _cfb(data, key, iv, segment, False, should_cancel)
 
 
-def aes_cfb_decrypt(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int = 128) -> bytes:
+def aes_cfb_decrypt(data: BytesLike, key: BytesLike, iv: BytesLike, segment: int = 128, *,
+                    should_cancel: ShouldCancel = None) -> bytes:
     """AES-CFB decryption with 8-bit (CFB8) or 128-bit (CFB128) segments; any length."""
-    return _cfb(data, key, iv, segment, True)
+    return _cfb(data, key, iv, segment, True, should_cancel)
 
 
-def aes_ofb(data: BytesLike, key: BytesLike, iv: BytesLike) -> bytes:
+def aes_ofb(data: BytesLike, key: BytesLike, iv: BytesLike, *, should_cancel: ShouldCancel = None) -> bytes:
     """AES-OFB (encryption and decryption are the same operation); any length."""
     data = as_bytes(data)
     round_keys = aes_expand_key(key)
     block = _key(iv, "IV", (16,))
     stream = []
-    for _ in range((len(data) + 15) // 16):
+    for _ in _polled(range((len(data) + 15) // 16), should_cancel):
         block = _encrypt_block(block, round_keys)
         stream.append(block)
     return _xor(data, b"".join(stream))
@@ -698,7 +727,8 @@ def hchacha20(key: BytesLike, nonce: BytesLike, rounds: int = 20) -> bytes:
     return _key_bytes(tuple(state[:4] + state[12:]))
 
 
-def chacha20(data: BytesLike, key: BytesLike, nonce: BytesLike, counter: int = 0, rounds: int = 20) -> bytes:
+def chacha20(data: BytesLike, key: BytesLike, nonce: BytesLike, counter: int = 0, rounds: int = 20, *,
+             should_cancel: ShouldCancel = None) -> bytes:
     """ChaCha20 encryption/decryption (and the reduced-round variants).
 
     A 12-byte nonce uses the RFC 8439 layout with a 32-bit block counter; an
@@ -714,7 +744,8 @@ def chacha20(data: BytesLike, key: BytesLike, nonce: BytesLike, counter: int = 0
     blocks = (len(data) + 63) // 64
     if blocks and counter + blocks - 1 >= 1 << counter_bits:
         raise CipherError(f"ChaCha20 block counter would overflow {counter_bits} bits")
-    stream = b"".join(_chacha_block(constants, key_words, nonce, counter + index, rounds) for index in range(blocks))
+    stream = b"".join(_chacha_block(constants, key_words, nonce, counter + index, rounds)
+                      for index in _polled(range(blocks), should_cancel))
     return _xor(data, stream)
 
 
@@ -784,7 +815,8 @@ def hsalsa20(key: BytesLike, nonce: BytesLike, rounds: int = 20) -> bytes:
     return _key_bytes(tuple(state[index] for index in (0, 5, 10, 15, 6, 7, 8, 9)))
 
 
-def salsa20(data: BytesLike, key: BytesLike, nonce: BytesLike, counter: int = 0, rounds: int = 20) -> bytes:
+def salsa20(data: BytesLike, key: BytesLike, nonce: BytesLike, counter: int = 0, rounds: int = 20, *,
+            should_cancel: ShouldCancel = None) -> bytes:
     """Salsa20 (8-byte nonce, 16- or 32-byte key) or XSalsa20 (24-byte nonce, 32-byte key) encryption/decryption.
 
     ``rounds`` counts single rounds (20 for Salsa20/20; 8 and 12 for the
@@ -795,7 +827,8 @@ def salsa20(data: BytesLike, key: BytesLike, nonce: BytesLike, counter: int = 0,
     blocks = (len(data) + 63) // 64
     if blocks and counter + blocks - 1 >= 1 << 64:
         raise CipherError("Salsa20 block counter would overflow 64 bits")
-    stream = b"".join(_salsa_block(constants, key_words, nonce, counter + index, rounds) for index in range(blocks))
+    stream = b"".join(_salsa_block(constants, key_words, nonce, counter + index, rounds)
+                      for index in _polled(range(blocks), should_cancel))
     return _xor(data, stream)
 
 
@@ -850,7 +883,7 @@ def _xtea_decrypt_block(v0: int, v1: int, keys: Tuple[int, int, int, int], round
 
 
 def _tea_run(data: BytesLike, key: BytesLike, rounds: int, delta: int, endian: str, mode: str, iv: BytesLike,
-             tail: str, what: str, block: BlockFunction, decrypt: bool) -> bytes:
+             tail: str, what: str, block: BlockFunction, decrypt: bool, should_cancel: ShouldCancel = None) -> bytes:
     data = as_bytes(data)
     key = _key(key, f"{what} key", (16,))
     rounds = _int(rounds, "rounds", 1, MAX_ROUNDS)
@@ -864,7 +897,7 @@ def _tea_run(data: BytesLike, key: BytesLike, rounds: int, delta: int, endian: s
         _whole_blocks(data, 8, what)
     keys = tuple(int.from_bytes(key[4 * i:4 * i + 4], endian) for i in range(4))  # type: ignore[arg-type]
     out = []
-    for offset in range(0, whole, 8):
+    for offset in _polled(range(0, whole, 8), should_cancel):
         chunk = data[offset:offset + 8]
         source = _xor(chunk, previous) if mode == "cbc" and not decrypt else chunk
         v0, v1 = block(int.from_bytes(source[:4], endian), int.from_bytes(source[4:], endian),  # type: ignore[arg-type]
@@ -881,32 +914,40 @@ def _tea_run(data: BytesLike, key: BytesLike, rounds: int, delta: int, endian: s
 
 
 def tea_encrypt(data: BytesLike, key: BytesLike, rounds: int = DEFAULT_ROUNDS, *, delta: int = TEA_DELTA,
-                endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error") -> bytes:
+                endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error",
+                should_cancel: ShouldCancel = None) -> bytes:
     """TEA encryption; ``rounds`` counts cycles (32 in the reference).
 
     ``mode`` is ``ecb`` or ``cbc`` (with the 8-byte ``iv``).  Data must be
     whole 8-byte blocks unless ``tail="plain"``, which leaves the last
     ``len % 8`` bytes unchanged.
     """
-    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "TEA", _tea_encrypt_block, False)
+    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "TEA", _tea_encrypt_block, False,
+                    should_cancel)
 
 
 def tea_decrypt(data: BytesLike, key: BytesLike, rounds: int = DEFAULT_ROUNDS, *, delta: int = TEA_DELTA,
-                endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error") -> bytes:
+                endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error",
+                should_cancel: ShouldCancel = None) -> bytes:
     """TEA decryption (parameters as :func:`tea_encrypt`)."""
-    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "TEA", _tea_decrypt_block, True)
+    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "TEA", _tea_decrypt_block, True,
+                    should_cancel)
 
 
 def xtea_encrypt(data: BytesLike, key: BytesLike, rounds: int = DEFAULT_ROUNDS, *, delta: int = TEA_DELTA,
-                 endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error") -> bytes:
+                 endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error",
+                 should_cancel: ShouldCancel = None) -> bytes:
     """XTEA encryption; ``rounds`` counts cycles (32 recommended); other parameters as :func:`tea_encrypt`."""
-    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "XTEA", _xtea_encrypt_block, False)
+    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "XTEA", _xtea_encrypt_block, False,
+                    should_cancel)
 
 
 def xtea_decrypt(data: BytesLike, key: BytesLike, rounds: int = DEFAULT_ROUNDS, *, delta: int = TEA_DELTA,
-                 endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error") -> bytes:
+                 endian: str = "big", mode: str = "ecb", iv: BytesLike = _ZERO_IV, tail: str = "error",
+                 should_cancel: ShouldCancel = None) -> bytes:
     """XTEA decryption (parameters as :func:`tea_encrypt`)."""
-    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "XTEA", _xtea_decrypt_block, True)
+    return _tea_run(data, key, rounds, delta, endian, mode, iv, tail, "XTEA", _xtea_decrypt_block, True,
+                    should_cancel)
 
 
 def _xxtea_params(data: BytesLike, key: BytesLike, rounds: int, delta: int,
@@ -931,7 +972,7 @@ def _xxtea_mx(total: int, y: int, z: int, p: int, e: int, keys: Tuple[int, ...])
 
 
 def xxtea_encrypt(data: BytesLike, key: BytesLike, rounds: int = 0, *, delta: int = TEA_DELTA,
-                  endian: str = "little") -> bytes:
+                  endian: str = "little", should_cancel: ShouldCancel = None) -> bytes:
     """XXTEA (Corrected Block TEA) encryption of the whole data as one block of 32-bit words.
 
     The data must be a multiple of 4 bytes, at least 8; ``rounds=0`` means the
@@ -947,7 +988,7 @@ def xxtea_encrypt(data: BytesLike, key: BytesLike, rounds: int = 0, *, delta: in
     for _ in range(rounds):
         total = (total + delta) & MASK32
         e = (total >> 2) & 3
-        for p in range(n):
+        for p in _polled(range(n), should_cancel, _POLL_EVERY_CHEAP):
             y = v[(p + 1) % n]
             v[p] = (v[p] + _xxtea_mx(total, y, z, p, e, keys)) & MASK32
             z = v[p]
@@ -955,7 +996,7 @@ def xxtea_encrypt(data: BytesLike, key: BytesLike, rounds: int = 0, *, delta: in
 
 
 def xxtea_decrypt(data: BytesLike, key: BytesLike, rounds: int = 0, *, delta: int = TEA_DELTA,
-                  endian: str = "little") -> bytes:
+                  endian: str = "little", should_cancel: ShouldCancel = None) -> bytes:
     """XXTEA (Corrected Block TEA) decryption (parameters as :func:`xxtea_encrypt`)."""
     data, v, keys, rounds, delta, endian = _xxtea_params(data, key, rounds, delta, endian)
     if not v:
@@ -965,7 +1006,7 @@ def xxtea_decrypt(data: BytesLike, key: BytesLike, rounds: int = 0, *, delta: in
     y = v[0]
     for _ in range(rounds):
         e = (total >> 2) & 3
-        for p in range(n - 1, -1, -1):
+        for p in _polled(range(n - 1, -1, -1), should_cancel, _POLL_EVERY_CHEAP):
             z = v[p - 1] if p else v[n - 1]
             v[p] = (v[p] - _xxtea_mx(total, y, z, p, e, keys)) & MASK32
             y = v[p]

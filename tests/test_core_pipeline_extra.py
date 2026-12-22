@@ -171,3 +171,91 @@ def test_dry_run_is_skipped_with_references_but_runtime_errors_stay_decoder_erro
     with pytest.raises(DecoderError):
         pipeline.apply(b"QUJD")
     assert P.step_spec("xor_word").param("width").int_choices == (1, 2, 4, 8)
+
+
+# ---------------------------------------------------------------------------
+# cancellation of slow steps
+# ---------------------------------------------------------------------------
+
+_KEY16 = "hex:" + "00" * 16
+_KEY32 = "hex:" + "11" * 32
+SLOW_RECIPES = {
+    "rc4": "rc4(key=abc)",
+    "aes_ecb_decrypt": f"aes_ecb_decrypt(key={_KEY16})",
+    "aes_ecb_encrypt": f"aes_ecb_encrypt(key={_KEY16})",
+    "aes_cbc_decrypt": f"aes_cbc_decrypt(key={_KEY16}, iv={_KEY16})",
+    "aes_cbc_encrypt": f"aes_cbc_encrypt(key={_KEY16}, iv={_KEY16})",
+    "aes_ctr": f"aes_ctr(key={_KEY16})",
+    "aes_cfb_decrypt": f"aes_cfb_decrypt(key={_KEY16}, iv={_KEY16})",
+    "aes_cfb_encrypt": f"aes_cfb_encrypt(key={_KEY16}, iv={_KEY16}, segment=8)",
+    "aes_ofb": f"aes_ofb(key={_KEY16}, iv={_KEY16})",
+    "chacha20": f"chacha20(key={_KEY32}, nonce=hex:{'00' * 12})",
+    "salsa20": f"salsa20(key={_KEY32}, nonce=hex:{'00' * 8})",
+    "tea_decrypt": f"tea_decrypt(key={_KEY16})",
+    "tea_encrypt": f"tea_encrypt(key={_KEY16})",
+    "xtea_decrypt": f"xtea_decrypt(key={_KEY16})",
+    "xtea_encrypt": f"xtea_encrypt(key={_KEY16})",
+    "xxtea_decrypt": f"xxtea_decrypt(key={_KEY16})",
+    "xxtea_encrypt": f"xxtea_encrypt(key={_KEY16})",
+    "dsl": 'dsl("b = b ^ 1")',
+}
+
+
+class _Canceller:
+    """``should_cancel`` that answers True from its ``after``-th call on (counting every call)."""
+
+    def __init__(self, after: int) -> None:
+        self.after = after
+        self.calls = 0
+
+    def __call__(self) -> bool:
+        self.calls += 1
+        return self.calls > self.after
+
+
+def test_every_slow_step_polls_cancellation():
+    from string_decoder.core.errors import DecodeCancelled
+
+    # the pure-Python ciphers and the DSL take seconds to minutes on a 16 MiB selection: all of them poll
+    assert {name for name in P.step_names() if P.step_spec(name).cancellable} == set(SLOW_RECIPES)
+    data = bytes(range(256)) * 2048  # 512 KiB: several polls in every slow loop
+    for name, recipe in SLOW_RECIPES.items():
+        pipeline = parse_recipe(recipe)
+        small = bytes(range(64))
+        assert pipeline.apply(small, lambda: False) == pipeline.apply(small), name  # polling changes nothing
+        with pytest.raises(DecodeCancelled) as info:
+            pipeline.apply(data, _Canceller(1))  # passes the poll before the step, stops inside it
+        assert str(info.value) == "step 1 (" + name + "): cancelled", name
+    # cancelling before a step stops a pipeline of fast steps too
+    with pytest.raises(DecodeCancelled) as info:
+        parse_recipe("xor_single(1) | not").apply(b"abc", _Canceller(1))
+    assert str(info.value) == "step 2 (not): cancelled"
+    assert parse_recipe("xor_single(1) | not").apply(b"abc", lambda: False) == C.not_bytes(C.xor_single(b"abc", 1))
+
+
+def test_cancellation_polls_are_spaced_and_validated():
+    from string_decoder.core.errors import DecodeCancelled
+
+    poll = _Canceller(10 ** 9)
+    C.aes_ecb_decrypt(bytes(16 * 4096), bytes(16), should_cancel=poll)
+    assert poll.calls == 4  # once every 1024 blocks
+    poll = _Canceller(10 ** 9)
+    C.rc4(bytes(3 * 65536), b"k", should_cancel=poll)
+    assert poll.calls == 3
+    with pytest.raises(CipherError):
+        C.aes_ofb(bytes(16), bytes(16), bytes(16), should_cancel="yes")  # type: ignore[arg-type]
+    program = P.compile_program("for each byte b: emit(b); skip")
+    assert program.run(b"abc", should_cancel=lambda: False) == b"abc"
+    with pytest.raises(DecodeCancelled):
+        program.run(b"abc", should_cancel=lambda: True)
+    with pytest.raises(DecoderError):
+        program.run(b"abc", should_cancel=1)  # type: ignore[arg-type]
+
+
+def test_a_cancelled_decode_is_a_failed_outcome():
+    from string_decoder.core.engine import decode_bytes
+
+    pipeline = parse_recipe(SLOW_RECIPES["aes_cbc_decrypt"])
+    outcome = decode_bytes(pipeline, bytes(16 * 4096), should_cancel=_Canceller(2))
+    assert not outcome.ok and outcome.error == "step 1 (aes_cbc_decrypt): cancelled"
+    assert decode_bytes(pipeline, bytes(32), should_cancel=lambda: False).ok

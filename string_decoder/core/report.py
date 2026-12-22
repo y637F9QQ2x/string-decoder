@@ -354,7 +354,9 @@ def _csv_cell(value: Any) -> str:
         return "yes" if value else "no"
     if isinstance(value, (list, tuple)):
         value = "; ".join(str(item) for item in value)
-    text = escape_text(str(value), MAX_FULL_TEXT)
+    value = str(value)
+    # no cap: the export holds the full text, as the JSON export does (an escape is at most 10 characters)
+    text = escape_text(value, 10 * len(value))
     return "'" + text if text.startswith(_FORMULA_STARTS) else text
 
 

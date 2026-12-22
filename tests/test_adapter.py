@@ -278,6 +278,35 @@ def test_apply_results_survives_per_item_failures(monkeypatch):
     assert any("record" in failure for failure in applied.failures)
 
 
+def test_single_decodes_and_annotation_can_be_cancelled():
+    # a slow cipher on a big selection polls the task's cancel flag instead of running for minutes
+    bv = bn.BinaryView(bytes(16 * 4096), start=BASE)
+    aes = parse_recipe("aes_ecb_decrypt(key=hex:" + "00" * 16 + ")")
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) > 1
+
+    cancelled = A.decode_range(bv, BASE, 16 * 4096, aes, should_cancel=cancel_on_second_poll)
+    assert cancelled.outcome.error == "step 1 (aes_ecb_decrypt): cancelled" and len(polls) == 2
+    assert A.decode_range(bv, BASE, 32, aes, should_cancel=lambda: False).outcome.error is None
+    at = A.decode_at(bv, BASE, aes, A.StringSource("fixed", 4096), should_cancel=lambda: True)
+    assert at.outcome.error == "step 1 (aes_ecb_decrypt): cancelled"
+    assert A.decode_at(bv, BASE, aes, A.StringSource("fixed", 32), should_cancel=lambda: False).outcome.error is None
+    # annotating polls before every result; what was written so far stays one undoable step
+    view = make_view()
+    good = A.decode_range(view, BASE, 12, XOR)
+    other = A.decode_at(view, BASE + 0x100, XOR, A.StringSource("prefix8", max_length=64))
+    answers = iter([False, True])
+    before = view.transactions
+    applied = A.apply_results(view, [good, other, good], should_cancel=lambda: next(answers))
+    assert applied.cancelled == 2 and applied.string_comments == 1 and view.transactions == before + 1
+    assert applied.statuses[1:] == ["not annotated: cancelled"] * 2
+    assert other.outcome.address == BASE + 0x100 and set(view.comments) == {BASE}
+    assert A.apply_results(view, [good], should_cancel=lambda: False).cancelled == 0
+
+
 def test_load_record_tolerates_garbage():
     bv = make_view()
     assert A.load_record(bv).size() == 0

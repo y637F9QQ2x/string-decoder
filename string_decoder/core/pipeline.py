@@ -19,6 +19,7 @@ configs references are written in their text form (``"$arg2"``).
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (
@@ -28,7 +29,7 @@ from typing import (
 
 from . import ciphers, textcodecs
 from .dsl import MAX_SOURCE_CHARS, Program, compile_program
-from .errors import CipherError, DecoderError, DSLError, ParseError
+from .errors import CipherError, DecodeCancelled, DecoderError, DSLError, ParseError
 from .refs import ArgRef, DataSlice, MemRef, Ref, format_ref, is_placeholder, parse_ref
 
 __all__ = (
@@ -137,6 +138,11 @@ class StepSpec:
     empty_ok: bool = True  # whether a dry run on b"" is a valid parameter check
     alignment: Alignment = 0
 
+    @property
+    def cancellable(self) -> bool:
+        """Whether ``func`` takes a ``should_cancel`` callback (the slow ciphers and the DSL poll it)."""
+        return "should_cancel" in inspect.signature(self.func).parameters
+
     def param(self, name: str) -> ParamSpec:
         for param in self.params:
             if param.name == name:
@@ -169,8 +175,9 @@ def _zlib_inverse(params: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
     return "zlib_compress", {"format": "zlib" if params["format"] == "auto" else params["format"]}
 
 
-def _run_dsl(data: bytes, program: Program, key: bytes = b"") -> bytes:
-    return program.run(data, key)
+def _run_dsl(data: bytes, program: Program, key: bytes = b"", *,
+             should_cancel: Optional[Callable[[], bool]] = None) -> bytes:
+    return program.run(data, key, should_cancel=should_cancel)
 
 
 _AES_KEY = ParamSpec("key", "bytes", sizes=(16, 24, 32), doc="AES key (16, 24 or 32 bytes)")
@@ -539,7 +546,8 @@ class CipherStep:
             params[name] = resolve(ref, self._spec.param(name))
         return make_step(self._spec.name, params)
 
-    def apply(self, data: bytes) -> bytes:
+    def apply(self, data: bytes, should_cancel: Optional[Callable[[], bool]] = None) -> bytes:
+        """Run the step; ``should_cancel`` is polled by the slow steps (see :attr:`StepSpec.cancellable`)."""
         data = ciphers.as_bytes(data)
         if self.placeholders:
             name, ref = self.placeholders[0]
@@ -551,6 +559,8 @@ class CipherStep:
             data = self._take_slices(data, kwargs, slices)
         if self._program is not None:
             kwargs["program"] = self._program
+        if should_cancel is not None and self._spec.cancellable:
+            kwargs["should_cancel"] = should_cancel
         return self._spec.func(data, **kwargs)
 
     def _take_slices(self, data: bytes, kwargs: Dict[str, Any], slices: List[Tuple[str, DataSlice]]) -> bytes:
@@ -668,6 +678,8 @@ def _with_context(exc: DecoderError, message: str) -> DecoderError:
         return CipherError(message + str(exc))
     if isinstance(exc, ParseError):
         return ParseError(message + str(exc))
+    if isinstance(exc, DecodeCancelled):
+        return DecodeCancelled(message + str(exc))
     return DecoderError(message + str(exc))
 
 
@@ -758,18 +770,25 @@ class TransformPipeline:
         """The pipeline with every placeholder replaced (see :meth:`CipherStep.bind`)."""
         return TransformPipeline(item.bind(resolve) if isinstance(item, CipherStep) else item for item in self._steps)
 
-    def apply(self, data: bytes) -> bytes:
+    def apply(self, data: bytes, should_cancel: Optional[Callable[[], bool]] = None) -> bytes:
         """Run every step in order.
 
         Errors keep their class (:class:`CipherError`, :class:`ParseError`,
-        :class:`DSLError`) and gain a ``step N (name):`` prefix.
+        :class:`DSLError`) and gain a ``step N (name):`` prefix.  With
+        ``should_cancel``, it is polled before every step and inside the slow
+        ones; a True answer raises :class:`~.errors.DecodeCancelled`.
         """
         data = ciphers.as_bytes(data)
         _check_size(data, "pipeline input")
         for index, item in enumerate(self._steps):
             prefix = f"step {index + 1} ({item.name}): "
             try:
-                result = item.apply(data)
+                if should_cancel is not None and should_cancel():
+                    raise DecodeCancelled("cancelled")
+                if should_cancel is None or not isinstance(item, CipherStep):
+                    result = item.apply(data)
+                else:
+                    result = item.apply(data, should_cancel)
             except DecoderError as exc:
                 raise _with_context(exc, prefix) from exc
             if not isinstance(result, (bytes, bytearray)):

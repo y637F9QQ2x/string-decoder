@@ -7,7 +7,7 @@ callers can catch one class and never see ``IndexError``, ``struct.error``,
 
 from __future__ import annotations
 
-__all__ = ("DecoderError", "ParseError", "CipherError", "DSLError", "DSLRuntimeError")
+__all__ = ("DecoderError", "ParseError", "CipherError", "DSLError", "DSLRuntimeError", "DecodeCancelled")
 
 
 class DecoderError(Exception):
@@ -20,6 +20,10 @@ class ParseError(DecoderError, ValueError):
 
 class CipherError(DecoderError, ValueError):
     """Invalid cipher parameters, or data a cipher cannot process (for example a partial block)."""
+
+
+class DecodeCancelled(DecoderError):
+    """A ``should_cancel`` callback asked a long-running transform to stop."""
 
 
 class DSLError(ParseError):

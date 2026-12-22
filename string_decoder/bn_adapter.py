@@ -358,8 +358,13 @@ def _bind(bv: Any, pipeline: TransformPipeline, args: Any = None) -> TransformPi
 
 
 def decode_range(bv: Any, start: int, length: int, pipeline: TransformPipeline, *,
-                 threshold: float = DEFAULT_THRESHOLD, terminator: str = "none") -> Decoded:
-    """Decode the bytes ``[start, start + length)``."""
+                 threshold: float = DEFAULT_THRESHOLD, terminator: str = "none",
+                 should_cancel: Optional[ShouldCancel] = None) -> Decoded:
+    """Decode the bytes ``[start, start + length)``.
+
+    ``should_cancel`` is polled by the slow steps of the pipeline; a cancelled
+    decode is a failed result whose error ends with ``cancelled``.
+    """
     if length > MAX_READ_BYTES:
         return Decoded(_failed(start, f"selection is larger than {MAX_READ_BYTES} bytes"), start)
     data = read_bytes(bv, start, length)
@@ -369,15 +374,18 @@ def decode_range(bv: Any, start: int, length: int, pipeline: TransformPipeline, 
         bound = _bind(bv, pipeline)
     except DecoderError as exc:
         return Decoded(_failed(start, str(exc), data), start)
-    return Decoded(decode_bytes(bound, data, threshold=threshold, terminator=terminator, address=start), start)
+    return Decoded(decode_bytes(bound, data, threshold=threshold, terminator=terminator, address=start,
+                                should_cancel=should_cancel), start)
 
 
 def decode_at(bv: Any, address: int, pipeline: TransformPipeline, source: StringSource, *,
-              threshold: float = DEFAULT_THRESHOLD, terminator: str = "none", args: Any = None) -> Decoded:
+              threshold: float = DEFAULT_THRESHOLD, terminator: str = "none", args: Any = None,
+              should_cancel: Optional[ShouldCancel] = None) -> Decoded:
     """Locate the string at ``address`` according to ``source`` and decode it.
 
     The ``auto`` terminator becomes ``wnul`` for UTF-16 layouts; a string
     that ran into ``max_length`` without a terminator gets a warning.
+    ``should_cancel`` as for :func:`decode_range`.
     """
     try:
         found = read_string(bv, address, source)
@@ -386,7 +394,7 @@ def decode_at(bv: Any, address: int, pipeline: TransformPipeline, source: String
         return Decoded(_failed(address, str(exc)))
     outcome = decode_bytes(bound, found.data, threshold=threshold,
                            terminator=effective_terminator(terminator, source.layout), address=address,
-                           warnings=_truncation_warning(found, source))
+                           warnings=_truncation_warning(found, source), should_cancel=should_cancel)
     return Decoded(outcome, address + window_offset(source.layout) + found.offset)
 
 
@@ -1266,6 +1274,7 @@ class ApplyResult:
     below_threshold: int = 0
     errors: int = 0
     truncated: int = 0
+    cancelled: int = 0
     failures: List[str] = field(default_factory=list)
     statuses: List[str] = field(default_factory=list)
     patched_ranges: List[Tuple[int, int]] = field(default_factory=list)
@@ -1492,11 +1501,15 @@ def _skip_reason(outcome: DecodeOutcome, options: ApplyOptions) -> Optional[str]
     return None
 
 
-def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = ApplyOptions()) -> ApplyResult:
+def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = ApplyOptions(),
+                  should_cancel: Optional[ShouldCancel] = None) -> ApplyResult:
     """Annotate the successful (and, with ``only_plausible``, plausible) results in one undoable step.
 
     The full results are always stored as the view's last results (also in
-    preview mode, which writes nothing else).
+    preview mode, which writes nothing else).  ``should_cancel`` is polled
+    before every result; once it returns True the remaining results are not
+    annotated (``cancelled`` counts them, their status says so) and what was
+    written so far stays one undoable step.
     """
     applied = ApplyResult()
     if options.preview:
@@ -1513,7 +1526,11 @@ def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = A
     if options.tags:
         _ensure_tag_type(bv)
     with _transaction(bv):
-        for item in results:
+        for index, item in enumerate(results):
+            if should_cancel is not None and should_cancel():
+                applied.cancelled = len(results) - index
+                applied.statuses.extend(["not annotated: cancelled"] * applied.cancelled)
+                break
             outcome = item.outcome
             reason = _skip_reason(outcome, options)
             if reason is not None:

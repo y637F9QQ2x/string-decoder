@@ -351,6 +351,22 @@ def test_brute_force_strings_passed_to_a_function(plugin_env):
     assert plugin_env.cmd_brute_force_calls(bv, decryptor) is None
 
 
+def test_brute_force_reports_strings_the_pre_recipe_left_out(plugin_env):
+    bv = make_view()
+    bn.UI_ENABLED = True
+    bn.queue_response("choice", 0)  # no follow-up action
+    samples = [b"!!!", C.base64_encode(enc(b"kernel32.dll")), C.base64_encode(enc(b"advapi32.dll")), b""]
+    options = plugin_env.BruteOptions(("xor_single",), plugin_env.TransformPipeline.from_config(
+        [{"name": "base64_decode"}]), None, "none", 3, b"", None, False, 8)
+    task = plugin_env._run_brute(bv, "test", lambda _: (samples, BASE, []), options, lambda *_: None, {})
+    assert dict(task.outcome[0].config) == {"name": "xor_single", "key": 0x55}
+    assert task.outcome[0].indices == (1, 2)
+    note = "2 of 4 string(s) scored, 2 left out (string 1: the pre-recipe failed: "
+    assert any(line.startswith(note) and line.endswith(", and others)") for line in logged("warn"))
+    report = bv.reports[-1][1]
+    assert note in report and "2 strings scored together" in report and "4 strings scored together" not in report
+
+
 # ---------------------------------------------------------------------------
 # results
 # ---------------------------------------------------------------------------

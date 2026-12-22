@@ -151,7 +151,7 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
     _setting(
         "scoreThreshold", "Score threshold", "number", DEFAULT_THRESHOLD,
         "Decoded strings scoring above this value (0 to 1) count as plausible. Profiles carry their own threshold.",
-        minValue=0, maxValue=1,
+        minValue=0, maxValue=1, precision=2,
     ),
     _setting(
         "stringLayout", "String layout", "string", "cstring",
@@ -746,6 +746,8 @@ def _summary(applied: adapter.ApplyResult, options: adapter.ApplyOptions, thresh
         lines.append(f"{applied.errors} result(s) failed to decode and were not annotated.")
     if applied.truncated:
         lines.append(f"{applied.truncated} truncated string(s) were not annotated (setting: Skip truncated strings).")
+    if applied.cancelled:
+        lines.append(f"Cancelled: {applied.cancelled} result(s) were not annotated.")
     if applied.patched_ranges:
         lines.append("Patched: " + ", ".join(f"0x{start:x}-0x{end:x}" for start, end in applied.patched_ranges[:10])
                      + (" ..." if len(applied.patched_ranges) > 10 else "") + " (Undo reverts it).")
@@ -767,7 +769,10 @@ def _finish(bv: Any, task: DecoderTask, title: str, results: List[adapter.Decode
             full_output: bool = False) -> List[adapter.Decoded]:
     task.report("annotating results")
     options = _confirm_patch(results, config.apply_options(annotate))
-    applied = adapter.apply_results(bv, results, options)
+    # a run cancelled while decoding still annotates what it decoded; a cancel from here on stops annotating
+    applied = adapter.apply_results(bv, results, options, None if task.cancelled else (lambda: task.cancelled))
+    if applied.cancelled:
+        adapter.log("warn", f"{title}: cancelled, {applied.cancelled} of {len(results)} result(s) not annotated")
     for failure in applied.failures[:MAX_LOGGED]:
         adapter.log("warn", failure)
     if len(applied.failures) > MAX_LOGGED:
@@ -845,7 +850,7 @@ def cmd_decode_selection(bv: Any, start: int, length: int) -> Optional[DecoderTa
     def work(task: DecoderTask) -> List[adapter.Decoded]:
         task.report(f"decoding {length} byte(s) at 0x{start:x}")
         result = adapter.decode_range(bv, start, length, selection.pipeline, threshold=selection.threshold,
-                                      terminator=terminator)
+                                      terminator=terminator, should_cancel=lambda: task.cancelled)
         result = replace(result, recipe=selection.label)
         return _finish(bv, task, "decoded selection", [result], selection, config, annotate, full_output=True)
 
@@ -941,7 +946,7 @@ def cmd_decode_at(bv: Any, address: int) -> Optional[DecoderTask]:
     def work(task: DecoderTask) -> List[adapter.Decoded]:
         task.report(f"decoding the string at 0x{where:x}")
         result = adapter.decode_at(bv, where, selection.pipeline, source, threshold=selection.threshold,
-                                   terminator=terminator)
+                                   terminator=terminator, should_cancel=lambda: task.cancelled)
         result = replace(result, recipe=selection.label)
         return _finish(bv, task, f"decoded string at 0x{where:x}", [result], selection, config, annotate, notes,
                        full_output=True)
@@ -1400,11 +1405,19 @@ def _run_brute(bv: Any, title: str, samples_of: Callable[[DecoderTask], Tuple[Li
                 md_escape(note) for note in notes or ["Nothing to brute-force."]) + "\n", "\n".join(notes))
             return []
         task.report(f"brute-forcing {len(samples)} string(s) ({', '.join(options.families)})")
+        skipped: List[Tuple[int, str]] = []
         candidates = brute_force_many(samples, list(options.families), top=options.top,
                                       terminator=options.terminator, aggregate=options.aggregate,
                                       should_cancel=lambda: task.cancelled, pre=options.pre, post=options.post,
                                       max_key_length=options.max_key_length, crib=options.crib,
-                                      crib_offset=options.crib_offset, terminated=options.terminated)
+                                      crib_offset=options.crib_offset, terminated=options.terminated,
+                                      skipped=skipped)
+        if skipped:
+            index, reason = skipped[0]
+            left_out = (f"{len(samples) - len(skipped)} of {len(samples)} string(s) scored, {len(skipped)} left out "
+                        f"(string {index + 1}: {reason}" + (", and others)" if len(skipped) > 1 else ")"))
+            adapter.log("warn", left_out)
+            notes.append(left_out)
         if task.cancelled:
             notes.append("Cancelled: the candidates are the best found so far.")
         if candidates:
@@ -1415,7 +1428,7 @@ def _run_brute(bv: Any, title: str, samples_of: Callable[[DecoderTask], Tuple[Li
             adapter.log("info", "no brute-force candidate produced mostly printable output")
         heading = f"{TITLE}: {title}"
         markdown = candidates_report(heading, candidates, address, pre=options.pre, post=options.post,
-                                     strings=len(samples), notes=notes)
+                                     strings=len(samples) - len(skipped), notes=notes)
         plaintext = "\n".join(
             f"{candidate.score:.3f}" + (f" (ranked by {candidate.rank_score:.3f})" if candidate.penalty else "")
             + f"  {format_recipe(candidate.recipe_config(options.pre, options.post))}"
@@ -1453,7 +1466,7 @@ def cmd_brute_force(bv: Any, start: int, length: int) -> Optional[DecoderTask]:
 
         def work(task: DecoderTask) -> List[adapter.Decoded]:
             result = adapter.decode_range(bv, start, length, pipeline, threshold=selection.threshold,
-                                          terminator=options.terminator)
+                                          terminator=options.terminator, should_cancel=lambda: task.cancelled)
             return _finish(bv, task, "decoded selection", [replace(result, recipe=selection.label)], selection,
                            config, annotate, full_output=True)
         return _start("decode selection", work)
@@ -1506,7 +1519,7 @@ def cmd_brute_force_at(bv: Any, address: int) -> Optional[DecoderTask]:
 
         def work(task: DecoderTask) -> List[adapter.Decoded]:
             result = adapter.decode_at(bv, where, pipeline, source, threshold=selection.threshold,
-                                       terminator=options.terminator)
+                                       terminator=options.terminator, should_cancel=lambda: task.cancelled)
             return _finish(bv, task, f"decoded string at 0x{where:x}", [replace(result, recipe=selection.label)],
                            selection, config, annotate, notes, full_output=True)
         return _start("decode string", work)

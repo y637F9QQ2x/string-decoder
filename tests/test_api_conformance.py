@@ -277,3 +277,21 @@ def test_settings_properties_follow_the_core_schema():
         assert {"title", "type", "description"} <= set(properties), key
         assert properties["type"] in {"array", "boolean", "number", "string", "object"}
         assert key.startswith(plugin.GROUP + ".")
+
+
+
+def test_fractional_number_settings_get_a_double_spin_box():
+    # BN renders a number setting without "precision" as an integer QSpinBox: a 0..1 threshold could
+    # then only be 0 or 1, and editing it in the UI would snap the default 0.5 to one of them
+    from string_decoder import plugin
+
+    fractional = 0
+    for key, properties in plugin.SETTINGS:
+        if properties["type"] != "number":
+            continue
+        values = [properties.get(name) for name in ("default", "minValue", "maxValue")]
+        if any(isinstance(value, float) and not value.is_integer() for value in values) or (
+                properties.get("maxValue") is not None and properties["maxValue"] <= 1):
+            fractional += 1
+            assert isinstance(properties.get("precision"), int) and properties["precision"] >= 2, key
+    assert fractional >= 1  # string_decoder.scoreThreshold

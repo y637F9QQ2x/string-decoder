@@ -65,7 +65,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from .errors import DSLError, DSLRuntimeError
+from .errors import DecodeCancelled, DSLError, DSLRuntimeError
 
 __all__ = (
     "MAX_SOURCE_CHARS",
@@ -116,6 +116,7 @@ MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_REPEAT = 65536
 MEM_SIZE = 65536
 DEFAULT_STEP_LIMIT = 20_000_000
+_POLL_EVERY = 16384  # input bytes between two cancellation polls
 MASK64 = (1 << 64) - 1
 
 KEYWORDS = frozenset({"for", "each", "byte", "if", "else", "repeat", "as", "emit", "skip"})
@@ -1105,14 +1106,21 @@ class Program:
     def canonical_source(self) -> str:
         return unparse(self.ast)
 
-    def run(self, data: bytes, key: bytes = b"", step_limit: int = DEFAULT_STEP_LIMIT) -> bytes:
-        """Transform ``data`` byte by byte; ``key`` backs ``key[]`` and ``klen``."""
+    def run(self, data: bytes, key: bytes = b"", step_limit: int = DEFAULT_STEP_LIMIT,
+            should_cancel: Optional[Callable[[], bool]] = None) -> bytes:
+        """Transform ``data`` byte by byte; ``key`` backs ``key[]`` and ``klen``.
+
+        ``should_cancel`` (when given) is polled every :data:`_POLL_EVERY`
+        bytes; a True answer raises :class:`~.errors.DecodeCancelled`.
+        """
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise DSLRuntimeError(f"data must be bytes, not {type(data).__name__}")
         if not isinstance(key, (bytes, bytearray, memoryview)):
             raise DSLRuntimeError(f"key must be bytes, not {type(key).__name__}")
         if isinstance(step_limit, bool) or not isinstance(step_limit, int) or step_limit < 0:
             raise DSLRuntimeError("step limit must be a non-negative integer")
+        if should_cancel is not None and not callable(should_cancel):
+            raise DSLRuntimeError("should_cancel must be a callable or None")
         data = bytes(data)
         key = bytes(key)
         if len(data) > MAX_DATA_BYTES:
@@ -1135,13 +1143,15 @@ class Program:
             env[_OUT] = bytearray()
             for execute in self._init:
                 execute(env)
-            return self._run_explicit(env, data, body)
+            return self._run_explicit(env, data, body, should_cancel)
         for execute in self._init:
             execute(env)
         out = bytearray(len(data))
         steps = self.init_cost
         per_byte = self.body_cost
         for position, value in enumerate(data):
+            if should_cancel is not None and not position % _POLL_EVERY and should_cancel():
+                raise DecodeCancelled("cancelled")
             steps += per_byte
             if steps > step_limit:  # pragma: no cover - the cost check above already guarantees this
                 raise DSLRuntimeError(f"step limit of {step_limit} exceeded")
@@ -1156,9 +1166,12 @@ class Program:
         return bytes(out)
 
     @staticmethod
-    def _run_explicit(env: Env, data: bytes, body: Tuple[Executor, ...]) -> bytes:
+    def _run_explicit(env: Env, data: bytes, body: Tuple[Executor, ...],
+                      should_cancel: Optional[Callable[[], bool]] = None) -> bytes:
         out: bytearray = env[_OUT]  # type: ignore[assignment]
         for position, value in enumerate(data):
+            if should_cancel is not None and not position % _POLL_EVERY and should_cancel():
+                raise DecodeCancelled("cancelled")
             env[_I] = position
             env[_B] = value
             env[_SKIPPED] = 0

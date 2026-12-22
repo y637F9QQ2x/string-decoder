@@ -163,7 +163,9 @@ class Candidate:
     families), ``output`` the decoded first string and ``outputs`` every
     decoded string; ``score`` is the (aggregated) plausibility and
     ``penalty`` the key-length penalty of a repeating XOR key (results are
-    ranked by :attr:`rank_score`).
+    ranked by :attr:`rank_score`).  ``indices`` holds the position in the
+    input samples of each of ``outputs`` (and ``per_string``): samples the
+    ``pre`` recipe rejects and empty ones are not scored.
     """
 
     steps: Steps
@@ -173,6 +175,7 @@ class Candidate:
     kind: str = ""
     per_string: Tuple[float, ...] = field(default=(), compare=False)
     penalty: float = field(default=0.0, compare=False)
+    indices: Tuple[int, ...] = field(default=(), compare=False)
 
     @property
     def rank_score(self) -> float:
@@ -816,13 +819,16 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
                      should_cancel: Optional[Callable[[], bool]] = None, pre: Optional[TransformPipeline] = None,
                      post: Optional[TransformPipeline] = None, max_key_length: int = DEFAULT_MAX_KEY_LENGTH,
                      crib: bytes = b"", crib_offset: Optional[int] = None,
-                     terminated: bool = False) -> List[Candidate]:
+                     terminated: bool = False, skipped: Optional[List[Tuple[int, str]]] = None) -> List[Candidate]:
     """Rank keys by their mean (or minimum) score over several encrypted strings.
 
     Every key is applied to every string; a key that decodes all of them to
     text wins over one that decodes a single string by chance.  Arguments as
     :func:`brute_force`; with ``pre`` the strings it cannot process are left
-    out (all failing raises :class:`ParseError`).
+    out (all failing raises :class:`ParseError`), and so are empty strings.
+    Each left-out string is appended to the list ``skipped`` (when given) as
+    ``(index in samples, reason)``; :attr:`Candidate.indices` maps the
+    outputs back to the samples.
     """
     if isinstance(samples, (bytes, bytearray, str)) or not isinstance(samples, (list, tuple)):
         raise ParseError("samples must be a list of byte strings")
@@ -846,26 +852,37 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
         crib_offset = _int(crib_offset, "crib_offset", 0, MAX_INPUT_BYTES)
     if not isinstance(terminated, bool):
         raise ParseError("terminated must be true or false")
+    if skipped is not None and not isinstance(skipped, list):
+        raise ParseError("skipped must be a list or None")
+    left_out: List[Tuple[int, str]] = []
+    kept = list(range(len(items)))
     if pre is not None:
         processed = []
-        problems = []
+        kept = []
         total = 0
-        for item in items:
+        for index, item in enumerate(items):
             try:
                 output = pre.apply(item)
             except DecoderError as exc:
-                problems.append(str(exc))
+                left_out.append((index, f"the pre-recipe failed: {exc}"))
                 continue
             total += len(output)
             if total > MAX_PRE_OUTPUT_BYTES:  # checked as it grows: a decompressing recipe can expand the input
                 raise ParseError(f"the pre-recipe output is limited to {MAX_PRE_OUTPUT_BYTES} bytes in total")
             processed.append(output)
-        if problems and not processed:
-            raise ParseError(f"the pre-recipe failed: {problems[0]}")
+            kept.append(index)
+        if left_out and not processed:
+            raise ParseError(left_out[0][1])
         items = processed
+    empty = "the pre-recipe output is empty" if pre is not None else "the string is empty"
+    left_out.extend((index, empty) for index, item in zip(kept, items) if not item)
+    kept = [index for index, item in zip(kept, items) if item]
     items = [item for item in items if item]
+    if skipped is not None:
+        skipped.extend(sorted(left_out))
     if not items:
         return []
+    indices = tuple(kept)
     heads = [item[:sample] for item in items]
     scorer = _Scorer(terminator, post, aggregate)
     penalty = _KeyPenalty(items, crib, terminated, post is None)
@@ -901,17 +918,17 @@ def brute_force_many(samples: Sequence[bytes], families: Sequence[str] = DEFAULT
             order = _search_xor_multi(heads, items, max_key_length, crib, crib_offset, terminated, should_cancel,
                                       scorer, penalty, offer_key=offer_xor_key, order=order)
             if scorer.cancelled:
-                return _finish(items, ranked, top, scorer, penalty, _cancelled)
+                return _finish(items, ranked, top, scorer, penalty, _cancelled, indices)
             continue
         for steps, outputs in _enumerate(family, heads):
             order += 1
             if should_cancel is not None and order % _CANCEL_EVERY == 0 and should_cancel():
                 # already cancelled: only the best candidate is decoded in full
-                return _finish(items, ranked, top, scorer, penalty, _cancelled)
+                return _finish(items, ranked, top, scorer, penalty, _cancelled, indices)
             offer(steps, outputs, family)
             if scorer.cancelled:  # requested while the candidate was scored
-                return _finish(items, ranked, top, scorer, penalty, _cancelled)
-    return _finish(items, ranked, top, scorer, penalty, should_cancel)
+                return _finish(items, ranked, top, scorer, penalty, _cancelled, indices)
+    return _finish(items, ranked, top, scorer, penalty, should_cancel, indices)
 
 
 def _cancelled() -> bool:
@@ -1053,7 +1070,8 @@ def _search_xor_multi(heads: Sequence[bytes], items: Sequence[bytes], max_length
 
 
 def _finish(items: Sequence[bytes], ranked: List[_Ranked], top: int, scorer: _Scorer,
-            penalty: _KeyPenalty, should_cancel: Optional[Callable[[], bool]] = None) -> List[Candidate]:
+            penalty: _KeyPenalty, should_cancel: Optional[Callable[[], bool]] = None,
+            indices: Tuple[int, ...] = ()) -> List[Candidate]:
     """Decode the best ``top`` candidates in full, score them again and rank them by score minus penalty.
 
     Once one candidate is decoded, ``should_cancel`` is polled before each
@@ -1072,6 +1090,7 @@ def _finish(items: Sequence[bytes], ranked: List[_Ranked], top: int, scorer: _Sc
         frozen = tuple(MappingProxyType(dict(config)) for config in steps)
         kind = family if len(steps) > 1 else ""
         cost = penalty(steps, raws, outputs)
-        results.append((score - cost, order, Candidate(frozen, outputs[0], score, outputs, kind, per_string, cost)))
+        results.append((score - cost, order, Candidate(frozen, outputs[0], score, outputs, kind, per_string, cost,
+                                                         indices)))
     results.sort(key=lambda item: (-item[0], item[1]))
     return [candidate for _, _, candidate in results]

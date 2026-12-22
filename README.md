@@ -522,7 +522,7 @@ dialogs say that the saved profiles could not be read and continue with the reci
 The decoding, parsing and scoring code lives in `string_decoder/core` (standard library only). The
 Binary Ninja side (`bn_adapter.py`, `plugin.py`) is tested against an offline stand-in of the Binary
 Ninja API in `tests/fake_binaryninja`, so no Binary Ninja installation or licence is needed. Run the
-tests the way CI does (CPython 3.10 to 3.13 on Linux, Windows and macOS); the last command fails when
+tests the way CI does (CPython 3.10 to 3.13 on Linux and Windows); the last command fails when
 the line and branch coverage of `string_decoder/core` drops below 90%:
 
 ```

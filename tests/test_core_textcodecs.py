@@ -259,6 +259,87 @@ def test_lzma_and_bz2():
         T.lzma_decompress(b"", "zip")
 
 
+def test_concatenated_streams_are_all_decompressed():
+    # RFC 1952 allows several gzip members; xz and pbzip2 write several streams: none may be dropped
+    first, second = b"first-" * 50, b"second" * 70
+    assert T.zlib_decompress(gzip.compress(first) + gzip.compress(second)) == first + second
+    assert T.zlib_decompress(gzip.compress(first) + gzip.compress(second), "gzip") == first + second
+    assert T.zlib_decompress(zlib.compress(first) + gzip.compress(second)) == first + second
+    assert T.bz2_decompress(bz2.compress(first) + bz2.compress(second)) == first + second
+    assert T.lzma_decompress(lzma.compress(first) + lzma.compress(second)) == first + second
+    assert T.lzma_decompress(lzma.compress(first) + bytes(4) + lzma.compress(second), "xz") == first + second
+    three = b"".join(gzip.compress(bytes([65 + index]) * 9) for index in range(3))
+    assert T.zlib_decompress(three) == b"A" * 9 + b"B" * 9 + b"C" * 9
+    # NUL padding between and after streams (and C string terminators) is not data
+    assert T.zlib_decompress(gzip.compress(first) + bytes(8) + gzip.compress(second) + bytes(3)) == first + second
+    assert T.zlib_decompress(zlib.compress(first) + b"\x00") == first
+    assert T.bz2_decompress(bz2.compress(first) + bytes(70000)) == first  # longer than one padding window
+
+
+def test_trailing_data_after_compressed_streams_is_reported():
+    data = b"GetProcAddress" * 10
+    for function, packed in ((T.zlib_decompress, zlib.compress(data)), (T.zlib_decompress, gzip.compress(data)),
+                             (lambda d: T.zlib_decompress(d, "raw"), T.zlib_compress(data, "raw")),
+                             (T.zlib_decompress, T.zlib_compress(data, "raw")),
+                             (T.lzma_decompress, lzma.compress(data)),
+                             (lambda d: T.lzma_decompress(d, "alone"), lzma.compress(data, format=lzma.FORMAT_ALONE)),
+                             (T.bz2_decompress, bz2.compress(data))):
+        with pytest.raises(ParseError) as info:
+            function(packed + b"\x00junk")
+        assert str(info.value).startswith("5 bytes of trailing data after the end of the ")
+    # a zlib stream is not followed by more zlib streams, and an explicit zlib format reads no gzip member
+    with pytest.raises(ParseError) as info:
+        T.zlib_decompress(zlib.compress(data) + zlib.compress(data))
+    assert "trailing data after the end of the zlib data" in str(info.value)
+    with pytest.raises(ParseError):
+        T.zlib_decompress(zlib.compress(data) + gzip.compress(data), "zlib")
+
+
+def test_bad_later_streams_raise_instead_of_being_dropped():
+    data = b"VirtualAlloc" * 20
+    member = gzip.compress(data)
+    with pytest.raises(ParseError) as info:
+        T.zlib_decompress(member + member[:-6])
+    assert str(info.value) == "gzip member 2 is truncated"
+    with pytest.raises(ParseError) as info:
+        T.zlib_decompress(member + b"\x1f\x8b\x08\x00garbage-after-a-gzip-magic")
+    assert str(info.value).startswith("invalid gzip member 2: ")
+    with pytest.raises(ParseError) as info:
+        T.bz2_decompress(bz2.compress(data) + bz2.compress(data)[:-8])
+    assert str(info.value) == "bzip2 data is truncated"
+    with pytest.raises(ParseError) as info:
+        T.lzma_decompress(lzma.compress(data) + b"\xfd7zXZ\x00" + bytes(20))
+    assert str(info.value).startswith("invalid lzma data: ")
+
+
+def test_concatenated_streams_are_bounded(monkeypatch):
+    monkeypatch.setattr(T, "_MAX_STREAMS", 3)
+    member = gzip.compress(b"x")
+    assert T.zlib_decompress(member * 3) == b"xxx"
+    with pytest.raises(ParseError) as info:
+        T.zlib_decompress(member * 4)
+    assert str(info.value) == "zlib data has more than 3 streams"
+    monkeypatch.setattr(T, "MAX_OUTPUT_BYTES", 1000)
+    # the limit holds for the total of all streams, not for each one
+    for function, packed in ((T.zlib_decompress, gzip.compress(bytes(600)) * 2),
+                             (T.lzma_decompress, lzma.compress(bytes(600)) * 2),
+                             (T.bz2_decompress, bz2.compress(bytes(600)) * 2)):
+        with pytest.raises(ParseError) as info:
+            function(packed)
+        assert "larger than the limit of 1000 bytes" in str(info.value)
+
+
+def test_streams_longer_than_one_input_window():
+    data = random.Random(7).randbytes(20000)  # incompressible: the packed stream spans several input windows
+    for function, packed in ((T.zlib_decompress, gzip.compress(data) * 2), (T.lzma_decompress, lzma.compress(data) * 2),
+                             (T.bz2_decompress, bz2.compress(data) * 2)):
+        assert len(packed) > 2 * T._FIRST_WINDOW
+        assert function(packed) == data * 2
+    with pytest.raises(ParseError) as info:
+        T.zlib_decompress(gzip.compress(data)[:-9])
+    assert str(info.value) == "zlib or gzip data is truncated"
+
+
 def test_lzma_dictionary_bomb_is_rejected():
     # a 13-byte .lzma header asking for a 4 GiB dictionary, then some stream bytes
     header = bytes([0x5D]) + (0xFFFFFFFF).to_bytes(4, "little") + b"\xff" * 8 + bytes(13)

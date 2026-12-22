@@ -94,6 +94,12 @@ _C_ESCAPES = MappingProxyType({
 _UNESCAPE_STYLES = ("auto", "percent", "c", "js")
 _ZLIB_FORMATS = MappingProxyType({"auto": 47, "zlib": 15, "gzip": 31, "raw": -15})
 _LZMA_FORMATS = ("auto", "xz", "alone")
+# Concatenated streams: at most this many per input (a bad input fails instead of looping), fed in
+# input windows that start small (cheap for many small streams) and grow (few calls for big ones).
+_MAX_STREAMS = 4096
+_FIRST_WINDOW = 4096
+_LAST_WINDOW = 1 << 20
+_PADDING_WINDOW = 1 << 16
 
 
 def _choice(value: object, name: str, choices: Tuple[str, ...]) -> str:
@@ -370,25 +376,88 @@ def unescape(data: bytes, style: str = "auto") -> bytes:
 # decompression
 # ---------------------------------------------------------------------------
 
-def _limited(output: bytes, what: str) -> bytes:
-    if len(output) > MAX_OUTPUT_BYTES:
+def _limited(total: int, what: str) -> int:
+    """``total`` (the output size so far); over the size limit raises :class:`ParseError`."""
+    if total > MAX_OUTPUT_BYTES:
         raise ParseError(f"{what} output is larger than the limit of {MAX_OUTPUT_BYTES} bytes")
-    return output
+    return total
+
+
+def _skip_padding(view: memoryview, position: int) -> int:
+    """The offset of the first non-NUL byte at or after ``position`` (``len(view)`` if none)."""
+    while position < len(view):
+        piece = bytes(view[position:position + _PADDING_WINDOW])
+        rest = piece.lstrip(b"\x00")
+        position += len(piece) - len(rest)
+        if rest:
+            break
+    return position
+
+
+def _streams(data: bytes, new, errors, what: str, memory: str,
+             magic: Optional[bytes]) -> Tuple[Optional[bytes], str, int]:
+    """Decompress ``data`` and every further stream (gzip member, xz or bzip2 stream) after it.
+
+    Returns ``(output, "", streams)``, or ``(None, problem, index)`` when stream ``index``
+    (counted from 0) is invalid (``problem`` is the decoder's message) or ``"truncated"``.  NUL
+    padding between and after streams is skipped (gzip and xz writers pad with zeros; C strings
+    end with one).  Any other trailing data raises :class:`ParseError`: no stream and no byte is
+    dropped silently.  Input is fed in growing windows of a memoryview, so a run of many small
+    streams costs work in proportion to the data, not to the data times the stream count.
+    """
+    view = memoryview(data)
+    parts = []
+    total = 0
+    position = 0
+    count = 0
+    while position < len(view):
+        if count == _MAX_STREAMS:
+            raise ParseError(f"{what} data has more than {_MAX_STREAMS} streams")
+        decompressor = new()
+        window = _FIRST_WINDOW
+        while True:
+            piece = view[position:position + window]
+            try:
+                output = decompressor.decompress(piece, MAX_OUTPUT_BYTES + 1 - total)
+            except errors as exc:
+                return None, str(exc), count
+            except MemoryError:  # pragma: no cover - depends on the free memory of the host
+                raise ParseError(memory) from None
+            # below the length limit a decoder takes the whole piece; at it the size check raises
+            total = _limited(total + len(output), what)
+            parts.append(output)
+            if decompressor.eof:
+                position += len(piece) - len(decompressor.unused_data)
+                break
+            position += len(piece)
+            if position >= len(view):
+                return None, "truncated", count
+            window = min(window * 2, _LAST_WINDOW)
+        count += 1
+        end = position
+        position = _skip_padding(view, position)
+        if position < len(view) and (magic is None or bytes(view[position:position + len(magic)]) != magic):
+            raise ParseError(f"{len(view) - end} bytes of trailing data after the end of the {what} data")
+    return b"".join(parts), "", count
 
 
 def _inflate(data: bytes, wbits: int) -> Tuple[Optional[bytes], str]:
-    """``(output, "")`` or ``(None, problem)``; output over the size limit raises :class:`ParseError`."""
-    decompressor = zlib.decompressobj(wbits)
-    try:
-        output = decompressor.decompress(data, MAX_OUTPUT_BYTES + 1)
-    except zlib.error as exc:
-        return None, str(exc).replace("Error -3 while decompressing data: ", "")
-    except MemoryError:  # pragma: no cover - depends on the free memory of the host
-        raise ParseError("zlib data needs more memory than is available") from None
-    _limited(output, "zlib")
-    if not decompressor.eof:
-        return None, "truncated"
-    return output, ""
+    """``(output, "")`` or ``(None, problem)``; output over the size limit raises :class:`ParseError`.
+
+    Further gzip members (RFC 1952 section 2.2) are decompressed and appended; other trailing data
+    and a bad later member raise :class:`ParseError`.
+    """
+    what = "raw deflate" if wbits < 0 else "zlib"
+    output, problem, index = _streams(data, lambda: zlib.decompressobj(wbits), zlib.error, what,
+                                      f"{what} data needs more memory than is available",
+                                      None if wbits in (-15, 15) else b"\x1f\x8b")
+    if output is not None:
+        return output, ""
+    problem = problem.replace("Error -3 while decompressing data: ", "")
+    if index:
+        raise ParseError(f"gzip member {index + 1} is truncated" if problem == "truncated"
+                         else f"invalid gzip member {index + 1}: {problem}")
+    return None, problem
 
 
 def zlib_decompress(data: bytes, format: str = "auto") -> bytes:
@@ -435,16 +504,12 @@ def lzma_decompress(data: bytes, format: str = "auto") -> bytes:
         return b""
     kind = {"auto": lzma.FORMAT_AUTO, "xz": lzma.FORMAT_XZ, "alone": lzma.FORMAT_ALONE}[format]
     # memlimit bounds the dictionary the (untrusted) stream header may make liblzma allocate
-    decompressor = lzma.LZMADecompressor(kind, memlimit=MAX_LZMA_MEMORY)
-    try:
-        output = decompressor.decompress(data, MAX_OUTPUT_BYTES + 1)
-    except lzma.LZMAError as exc:
-        raise ParseError(f"invalid lzma data: {exc}") from None
-    except MemoryError:  # pragma: no cover - depends on the free memory of the host
-        raise ParseError(f"lzma data needs more than {MAX_LZMA_MEMORY} bytes of decoder memory") from None
-    _limited(output, "lzma")
-    if not decompressor.eof:
-        raise ParseError("lzma data is truncated")
+    output, problem, _ = _streams(data, lambda: lzma.LZMADecompressor(kind, memlimit=MAX_LZMA_MEMORY),
+                                  lzma.LZMAError, "lzma",
+                                  f"lzma data needs more than {MAX_LZMA_MEMORY} bytes of decoder memory",
+                                  None if format == "alone" else b"\xfd7zXZ\x00")
+    if output is None:
+        raise ParseError("lzma data is truncated" if problem == "truncated" else f"invalid lzma data: {problem}")
     return output
 
 
@@ -455,16 +520,10 @@ def bz2_decompress(data: bytes) -> bytes:
         raise CipherError("this Python has no bz2 module")
     if not data:
         return b""
-    decompressor = bz2.BZ2Decompressor()
-    try:
-        output = decompressor.decompress(data, MAX_OUTPUT_BYTES + 1)
-    except (OSError, ValueError) as exc:
-        raise ParseError(f"invalid bzip2 data: {exc}") from None
-    except MemoryError:  # pragma: no cover - depends on the free memory of the host
-        raise ParseError("bzip2 data needs more memory than is available") from None
-    _limited(output, "bzip2")
-    if not decompressor.eof:
-        raise ParseError("bzip2 data is truncated")
+    output, problem, _ = _streams(data, bz2.BZ2Decompressor, (OSError, ValueError), "bzip2",
+                                  "bzip2 data needs more memory than is available", b"BZh")
+    if output is None:
+        raise ParseError("bzip2 data is truncated" if problem == "truncated" else f"invalid bzip2 data: {problem}")
     return output
 
 

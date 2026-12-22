@@ -89,6 +89,32 @@ def test_pre_and_post_recipes():
     assert brute_force_many(mixed, ["xor_single"], pre=parse_recipe("base64_decode"))[0].outputs == (b"kernel32.dll",)
 
 
+def test_left_out_strings_are_reported_and_outputs_map_back_to_the_samples():
+    # 4 samples, 3 of them rejected by the pre-recipe or empty: none may vanish without a trace
+    samples = [b"!!!", C.base64_encode(C.xor_single(b"kernel32.dll", 7)), b"", C.base64_encode(b"")]
+    skipped = []
+    best = brute_force_many(samples, ["xor_single"], pre=parse_recipe("base64_decode"), skipped=skipped)[0]
+    assert best.outputs == (b"kernel32.dll",) and len(best.per_string) == 1
+    assert best.indices == (1,)  # the output is the one of samples[1], not of samples[0]
+    assert [index for index, _ in skipped] == [0, 2, 3]
+    assert skipped[0][1].startswith("the pre-recipe failed: ")
+    assert skipped[1][1] == skipped[2][1] == "the pre-recipe output is empty"
+    # without a pre-recipe only empty strings are left out
+    skipped = []
+    plain = [b"", C.xor_single(b"user32.dll", 9), C.xor_single(b"advapi32.dll", 9)]
+    best = brute_force_many(plain, ["xor_single"], skipped=skipped)[0]
+    assert skipped == [(0, "the string is empty")] and best.indices == (1, 2)
+    assert best.outputs == (b"user32.dll", b"advapi32.dll")
+    # nothing left out: every index, in order; an empty result still reports what was left out
+    skipped = []
+    assert brute_force_many(plain[1:], ["xor_single"], skipped=skipped)[0].indices == (0, 1) and skipped == []
+    assert brute_force_many([b"", b""], skipped=skipped) == [] and skipped == [(0, "the string is empty"),
+                                                                             (1, "the string is empty")]
+    assert brute_force(C.xor_single(b"user32.dll", 9), ["xor_single"])[0].indices == (0,)
+    with pytest.raises(ParseError):
+        brute_force_many(plain, ["xor_single"], skipped=())  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("family,steps,make", [
     ("xor_rol", [{"name": "xor_single", "key": 0x10}, {"name": "rol_byte", "n": 3}],
      lambda data: C.xor_single(C.ror_byte(data, 3), 0x10)),

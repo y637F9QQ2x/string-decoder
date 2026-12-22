@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from .ciphers import as_bytes
 from .errors import DecoderError, ParseError
@@ -72,13 +72,15 @@ def _check_warnings(warnings: object) -> Tuple[str, ...]:
 
 def decode_bytes(pipeline: TransformPipeline, data: bytes, *, threshold: float = DEFAULT_THRESHOLD,
                  terminator: str = "none", address: Optional[int] = None,
-                 warnings: Tuple[str, ...] = ()) -> DecodeOutcome:
+                 warnings: Tuple[str, ...] = (), should_cancel: Optional[Callable[[], bool]] = None) -> DecodeOutcome:
     """Decode ``data`` with ``pipeline``.
 
     Decoding problems (:class:`DecoderError`) are reported in the outcome
     instead of being raised; invalid arguments still raise :class:`ParseError`.
     ``warnings`` are copied into the outcome (for problems found while the
-    encoded string was located).
+    encoded string was located).  ``should_cancel`` is passed to
+    :meth:`~.pipeline.TransformPipeline.apply`: a cancelled decode is an
+    outcome whose error ends with ``cancelled``.
     """
     if not isinstance(pipeline, TransformPipeline):
         raise ParseError("decode_bytes needs a TransformPipeline")
@@ -89,7 +91,7 @@ def decode_bytes(pipeline: TransformPipeline, data: bytes, *, threshold: float =
     notes = _check_warnings(warnings)
     alignment = pipeline.alignment
     try:
-        full = pipeline.apply(source)
+        full = pipeline.apply(source, should_cancel)
     except DecoderError as exc:
         return DecodeOutcome(address, source, b"", 0.0, False, "", "binary", str(exc), alignment=alignment,
                              warnings=notes)

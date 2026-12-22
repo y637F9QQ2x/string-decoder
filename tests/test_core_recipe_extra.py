@@ -17,7 +17,7 @@ from string_decoder.core.profiles import DecoderProfile, dumps_profiles, loads_p
 from string_decoder.core.recipe import format_recipe, parse_recipe, recipe_steps
 from string_decoder.core.refs import ArgRef, DataSlice, MemRef
 from string_decoder.core.report import (
-    EXPORT_FIELDS, ReportRow, address_link, comment_line, export_csv, export_json, hexdump, outcomes_report,
+    EXPORT_FIELDS, MAX_FULL_TEXT, ReportRow, address_link, comment_line, export_csv, export_json, hexdump, outcomes_report,
     profiles_report,
 )
 
@@ -168,3 +168,15 @@ def test_exports():
     assert rows[2][text_column] == "line\\nbreak"
     assert rows[1][EXPORT_FIELDS.index("plausible")] == "yes" and rows[1][EXPORT_FIELDS.index("warnings")] == "a; b"
     assert rows[2][EXPORT_FIELDS.index("address")] == ""
+
+
+
+def test_csv_export_is_not_cut():
+    # the CSV holds the same full text as the JSON export, however long, and no "..." marker
+    long_text = "A" * (MAX_FULL_TEXT + 10) + "\n" + "\U0001f600\x07" * 5000 + "end"
+    long_hex = "41" * (MAX_FULL_TEXT // 2 + 7)  # longer than MAX_FULL_TEXT, below the csv reader field limit
+    rows = list(csv.reader(io.StringIO(export_csv([{"text": long_text, "output_hex": long_hex}]))))
+    cell = rows[1][EXPORT_FIELDS.index("text")]
+    assert cell == "A" * (MAX_FULL_TEXT + 10) + "\\n" + "\U0001f600\\x07" * 5000 + "end"
+    assert rows[1][EXPORT_FIELDS.index("output_hex")] == long_hex
+    assert json.loads(export_json([{"text": long_text}]))["strings"][0]["text"] == long_text
