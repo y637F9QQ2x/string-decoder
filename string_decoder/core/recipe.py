@@ -55,6 +55,8 @@ _DIGITS = MappingProxyType(
 _ESCAPES = MappingProxyType({"\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r", "t": "\t", "0": "\0"})
 _PUNCT = frozenset("()|,=")
 _WORD_NONE = frozenset({"none", "null"})
+#: Bare words that start with a digit (the ``cryptderivekey`` cipher ``3des``), read as words, not numbers.
+_DIGIT_WORDS = frozenset({"3des"})
 _BASE64_NAMES = MappingProxyType({ciphers.URLSAFE_BASE64: "urlsafe", ciphers.STD_BASE64: "std"})
 _BASE32_NAMES = MappingProxyType({ciphers.HEX_BASE32: "hex", ciphers.ZBASE32: "zbase32", ciphers.STD_BASE32: "std"})
 _RADIX = MappingProxyType({"0x": 16, "0o": 8, "0b": 2})
@@ -162,6 +164,13 @@ def _tokenize(text: str) -> List[Token]:
             token, pos = _string_token(text, pos)
             tokens.append(token)
         elif char == "-" or "0" <= char <= "9":
+            end = pos
+            while end < length and text[end] in _NAME_CHARS:
+                end += 1
+            if text[pos:end].lower() in _DIGIT_WORDS:
+                tokens.append(("name", text[pos:end], pos))
+                pos = end
+                continue
             token, pos = _int_token(text, pos)
             tokens.append(token)
         elif char == "@" or text.startswith("$arg", pos) or text.startswith("data[", pos):

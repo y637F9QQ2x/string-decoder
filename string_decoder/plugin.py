@@ -773,10 +773,13 @@ def _finish(bv: Any, task: DecoderTask, title: str, results: List[adapter.Decode
     applied = adapter.apply_results(bv, results, options, None if task.cancelled else (lambda: task.cancelled))
     if applied.cancelled:
         adapter.log("warn", f"{title}: cancelled, {applied.cancelled} of {len(results)} result(s) not annotated")
-    for failure in applied.failures[:MAX_LOGGED]:
+    # problems of the whole run are reported in full; only the per-address problems are capped
+    run_problems = list(applied.notes)
+    failures = [failure for failure in applied.failures if failure not in run_problems]
+    for failure in run_problems + failures[:MAX_LOGGED]:
         adapter.log("warn", failure)
-    if len(applied.failures) > MAX_LOGGED:
-        adapter.log("warn", f"{len(applied.failures) - MAX_LOGGED} more annotation problem(s) not shown")
+    if len(failures) > MAX_LOGGED:
+        adapter.log("warn", f"{len(failures) - MAX_LOGGED} more annotation problem(s) not shown")
     outcomes = [item.outcome for item in results]
     decoded = sum(1 for outcome in outcomes if outcome.ok)
     plausible = sum(1 for outcome in outcomes if outcome.plausible)
@@ -786,9 +789,9 @@ def _finish(bv: Any, task: DecoderTask, title: str, results: List[adapter.Decode
                         f"{applied.highlights} highlight(s), {applied.patched} patch(es)")
     for outcome in [outcome for outcome in outcomes if outcome.ok][:MAX_LOGGED]:
         adapter.log("debug", f"0x{outcome.address or 0:x}: {preview(outcome)}")
-    report_notes = list(notes) + [f"Problem at {failure}" for failure in applied.failures[:MAX_LOGGED]]
-    if len(applied.failures) > MAX_LOGGED:
-        report_notes.append(f"{len(applied.failures) - MAX_LOGGED} more problem(s) are in the log.")
+    report_notes = list(notes) + run_problems + [f"Problem at {failure}" for failure in failures[:MAX_LOGGED]]
+    if len(failures) > MAX_LOGGED:
+        report_notes.append(f"{len(failures) - MAX_LOGGED} more problem(s) are in the log.")
     if not outcomes:
         report_notes.append("Nothing was found to decode.")
     markdown = outcomes_report(f"{TITLE}: {title}", outcomes, selection.label, selection.threshold,

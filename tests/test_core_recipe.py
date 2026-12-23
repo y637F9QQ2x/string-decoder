@@ -317,3 +317,16 @@ def test_derivations_per_recipe_are_limited():
     assert f"at most {R.MAX_DERIVATIONS} key derivations" in str(info.value)
     with pytest.raises(ParseError):
         parse_recipe("rc4(key=" + "md5(" * 3 + '"x"' + ")" * 3 + ") | " + sixteen)
+
+
+def test_cryptderivekey_takes_the_bare_word_3des_as_documented():
+    from string_decoder.core import derive as D
+
+    expected = D.crypt_derive_key("sha1", b"secret", 24, "3des")
+    for cipher in ("3des", '"3des"', "3DES"):
+        recipe = parse_recipe(f'des_cbc_decrypt(key=cryptderivekey(sha1, "secret", 24, {cipher}), iv=hex:0000000000000000)')
+        assert recipe.steps[0].params["key"] == expected
+    with pytest.raises(ParseError, match="invalid number '3dex'"):
+        parse_recipe('rc4(key=cryptderivekey(sha1, "secret", 16, 3dex))')
+    with pytest.raises(ParseError, match="invalid number '12abc'"):
+        parse_recipe("xor_single(12abc)")

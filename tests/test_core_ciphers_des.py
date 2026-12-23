@@ -111,7 +111,7 @@ def test_recipe_steps_and_cryptoapi_style_key():
     assert step_spec("des_cbc_decrypt").param("key").sizes == (8, 16, 24)
     assert step_spec("des_ecb_decrypt").alignment == 8
     # CryptDeriveKey(CALG_3DES) from a SHA-1 hash, CBC with a zero IV and PKCS#5 padding (CryptEncrypt's default)
-    key = 'cryptderivekey(sha1, "secret", 24, "3des")'  # quoted: a word cannot start with a digit
+    key = 'cryptderivekey(sha1, "secret", 24, "3des")'  # the quoted form (the bare word 3des works too)
     encrypt = parse_recipe(f"pkcs7_pad(block_size=8) | des_cbc_encrypt(key={key}, iv=hex:0000000000000000)")
     decrypt = parse_recipe(f"des_cbc_decrypt(key={key}, iv=hex:0000000000000000) | pkcs7_unpad(block_size=8)")
     secret = "kernel32.dll".encode()

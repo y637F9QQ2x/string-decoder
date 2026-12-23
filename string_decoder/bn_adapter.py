@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import itertools
 import json
 import os
 import re
@@ -111,6 +110,9 @@ MAX_READ_BYTES = 16 * 1024 * 1024
 MAX_CALL_SITES = 100_000
 #: Most callers read to count the calls shown in a dialog title (on the UI thread); beyond it "at least N".
 MAX_COUNTED_CALL_SITES = 1000
+#: The dialog count reads at most this many times the call limit in caller references (thunk and duplicate
+#: references included) before it gives up with "at least N".
+_COUNT_REFS_FACTOR = 4
 MAX_RECORDED = 500_000
 MAX_STORED_RESULTS = 20_000
 MAX_STORED_OUTPUT = 64 * 1024
@@ -634,12 +636,24 @@ def _add_note(notes: Optional[List[str]], note: str) -> None:
         notes.append(note)
 
 
+def _read_refs(bv: Any, target: int) -> Iterator[Any]:
+    """The caller references of ``target``, read one at a time; a backend failure ends the list."""
+    try:
+        yield from bv.get_callers(target)
+    except Exception:  # pragma: no cover - defensive: analysis backend failure
+        return
+
+
 def _walk_call_sites(bv: Any, func: Any, follow_thunks: bool, limit: int,
                      max_refs: Optional[int] = None) -> Tuple[Dict[int, CallSite], bool]:
     """``(calls of func by address, truncated)``: at most ``limit`` calls and, with ``max_refs``, that many references.
 
-    ``truncated`` is True only when more calls (or references) exist than were
-    kept: exactly ``limit`` calls are not a truncation.
+    ``truncated`` is True only when more calls exist than were kept (a new
+    call address arrives once ``limit`` are kept), or when the raw reference
+    cap ``max_refs`` is exceeded.  Exactly ``limit`` calls are not a
+    truncation, and thunk references or several references to one call do
+    not count against ``limit``; ``max_refs`` is a separate hard cap on the
+    references read (callers pass a value well above ``limit``).
     """
     sites: Dict[int, CallSite] = {}
     pending: List[Tuple[int, str, int]] = [(func.start, "", 0)]
@@ -650,14 +664,18 @@ def _walk_call_sites(bv: Any, func: Any, follow_thunks: bool, limit: int,
         if target in visited:
             continue
         visited.add(target)
-        try:
-            callers = bv.get_callers(target)
-            # bounded reads: one reference more than the budget shows that there are more
-            refs = list(callers if max_refs is None else itertools.islice(callers, max_refs - seen + 1))
-        except Exception:  # pragma: no cover - defensive: analysis backend failure
-            refs = []
-        seen += len(refs)
+        if max_refs is None:
+            try:
+                refs: Any = list(bv.get_callers(target))
+            except Exception:  # pragma: no cover - defensive: analysis backend failure
+                refs = []
+        else:
+            # read lazily: the walk stops at the first call over the limit, or one reference over the hard cap
+            refs = _read_refs(bv, target)
         for ref in refs:
+            seen += 1
+            if max_refs is not None and seen > max_refs:
+                return sites, True
             caller = getattr(ref, "function", None)
             address = getattr(ref, "address", None)
             if caller is None or isinstance(address, bool) or not isinstance(address, int):
@@ -668,8 +686,6 @@ def _walk_call_sites(bv: Any, func: Any, follow_thunks: bool, limit: int,
             if address not in sites and len(sites) >= limit:
                 return sites, True
             sites.setdefault(address, CallSite(caller, address, None, via.rstrip("; ")))
-        if max_refs is not None and seen > max_refs:
-            return sites, True
     return sites, False
 
 
@@ -695,11 +711,13 @@ def call_sites(bv: Any, func: Any, follow_thunks: bool = True, *,
 def count_call_sites(bv: Any, func: Any, limit: int = MAX_COUNTED_CALL_SITES) -> Tuple[int, bool]:
     """``(number of direct and thunk calls of func, more)`` for a dialog title, reading at most about ``limit`` callers.
 
-    ``more`` is True when the count stopped at the limit: the number is then
-    a lower bound.  Unlike :func:`call_sites` this does not read every caller,
+    ``more`` is True when there are more than ``limit`` calls, or when more
+    than :data:`_COUNT_REFS_FACTOR` x ``limit`` caller references (thunk and
+    duplicate references included) had to be read: the number is then a
+    lower bound.  Unlike :func:`call_sites` this does not read every caller,
     so it is cheap enough to run on the UI thread.
     """
-    sites, more = _walk_call_sites(bv, func, True, limit, limit)
+    sites, more = _walk_call_sites(bv, func, True, limit, _COUNT_REFS_FACTOR * max(1, limit))
     return len(sites), more
 
 
@@ -823,22 +841,25 @@ class _Poll:
 def _expand_wrappers(bv: Any, sites: List[CallSite], pointer_index: int, mask: int, depth: int = 0, *,
                      memo: Optional[Dict[int, List[CallSite]]] = None,
                      should_cancel: Optional[ShouldCancel] = None,
-                     notes: Optional[List[str]] = None) -> List[CallSite]:
+                     notes: Optional[List[str]] = None, name: str = "") -> List[CallSite]:
     """Replace calls inside wrapper functions (that pass their own parameter on) by the calls of the wrappers.
 
     The calls of each wrapper are looked up once (``memo``, keyed by the
     wrapper's start).  At most :data:`MAX_CALL_SITES` calls are returned (a
     warning is logged and, when ``notes`` is given, a report note added when
-    there are more); when ``should_cancel`` returns True the calls expanded so
-    far are returned.
+    there are more; both name the decryptor ``name`` when given, so that the
+    notes of several decryptors stay apart); when ``should_cancel`` returns
+    True the calls expanded so far are returned.
     """
     expanded, status = _expand(bv, sites, pointer_index, mask, depth, MAX_CALL_SITES,
                                {} if memo is None else memo, should_cancel, notes)
     if status == _TRUNCATED:
-        log("warn", f"more than {MAX_CALL_SITES} call sites through wrappers; only {MAX_CALL_SITES} of them "
-                    "(the first expanded) are decoded")
-        _add_note(notes, f"There are more than {MAX_CALL_SITES} call sites through wrappers (at least "
-                         f"{MAX_CALL_SITES + 1}); only {MAX_CALL_SITES} of them were decoded (the call-site limit).")
+        prefix = f"{name}: " if name else ""
+        log("warn", f"{prefix}more than {MAX_CALL_SITES} call sites through wrappers; only {MAX_CALL_SITES} of "
+                    "them (the first expanded) are decoded")
+        _add_note(notes, f"{prefix}{'there' if name else 'There'} are more than {MAX_CALL_SITES} call sites through "
+                         f"wrappers (at least {MAX_CALL_SITES + 1}); only {MAX_CALL_SITES} of them were decoded "
+                         "(the call-site limit).")
     expanded.sort(key=lambda item: item.address)
     return expanded
 
@@ -1127,7 +1148,7 @@ def decode_call_sites(bv: Any, func: Any, pipeline: TransformPipeline, *, pointe
     if options.follow_wrappers:
         poll = _Poll(should_cancel) if should_cancel is not None else None
         sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=poll,
-                                 notes=budget.limit_notes)
+                                 notes=budget.limit_notes, name=_name(func))
         if poll is not None and poll.cancelled:
             return [], True
     results: List[Decoded] = []
@@ -1269,7 +1290,8 @@ def call_site_strings(bv: Any, func: Any, options: CallOptions, source: StringSo
     mask = _address_mask(bv)
     sites = call_sites(bv, func, options.follow_thunks, notes=notes)
     if options.follow_wrappers:
-        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=should_cancel, notes=notes)
+        sites = _expand_wrappers(bv, sites, options.pointer_index, mask, should_cancel=should_cancel, notes=notes,
+                                 name=_name(func))
     strings: List[bytes] = []
     seen: Set[bytes] = set()
     collected = 0
@@ -1337,6 +1359,8 @@ class ApplyResult:
     failures: List[str] = field(default_factory=list)
     statuses: List[str] = field(default_factory=list)
     patched_ranges: List[Tuple[int, int]] = field(default_factory=list)
+    #: Problems of the whole run (not of one address), also in ``failures``: a report lists every one of them.
+    notes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1560,6 +1584,12 @@ def _skip_reason(outcome: DecodeOutcome, options: ApplyOptions) -> Optional[str]
     return None
 
 
+def _run_problem(applied: ApplyResult, problem: str) -> None:
+    """Record a problem of the whole run: in ``failures`` (as before) and in ``notes`` (reported in full)."""
+    applied.failures.append(problem)
+    applied.notes.append(problem)
+
+
 def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = ApplyOptions(),
                   should_cancel: Optional[ShouldCancel] = None) -> ApplyResult:
     """Annotate the successful (and, with ``only_plausible``, plausible) results in one undoable step.
@@ -1658,19 +1688,17 @@ def apply_results(bv: Any, results: Sequence[Decoded], options: ApplyOptions = A
             merged = load_record(bv)
             merged.update(record)
             if merged.size() > MAX_RECORDED:
-                applied.failures.append(
-                    f"more than {MAX_RECORDED} annotations: the record used by 'Clear decoder annotations' was not "
-                    "updated"
-                )
+                _run_problem(applied, f"more than {MAX_RECORDED} annotations: the record used by 'Clear decoder "
+                                      "annotations' was not updated")
             else:
                 try:
                     _store_state(bv, METADATA_KEY, merged.to_metadata())
                 except Exception as exc:  # pragma: no cover - defensive: metadata backend failure
-                    applied.failures.append(f"could not store the annotation record: {exc}")
+                    _run_problem(applied, f"could not store the annotation record: {exc}")
         if options.inline_strings and decoded:
             problem = _store_decoded(bv, decoded)
             if problem is not None:
-                applied.failures.append(problem)
+                _run_problem(applied, problem)
     _store_results(bv, results, applied.statuses)
     if options.inline_strings and decoded:
         _reanalyze(bv, reanalyze, decoded)
