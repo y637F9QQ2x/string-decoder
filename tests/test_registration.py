@@ -131,7 +131,7 @@ def test_a_second_registration_of_the_settings_is_not_a_problem(monkeypatch):
     assert not [line for level, line, _ in bn.LOG if level == "warn"]
     bad = ("string_decoder.broken", {"title": "Broken", "type": "nonsense", "description": "x"})
     monkeypatch.setattr(plugin, "SETTINGS", plugin.SETTINGS + (bad,))
-    plugin._register_settings()  # a key that is genuinely rejected is still reported
+    plugin._register_settings()  # a key that the settings API rejects is still reported
     assert [line for level, line, _ in bn.LOG if level == "warn"] == ["could not register setting string_decoder.broken"]
 
 

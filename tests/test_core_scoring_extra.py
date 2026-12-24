@@ -16,7 +16,7 @@ BACKSLASH = "\\"
 
 
 def test_reported_near_misses_are_not_plausible():
-    # outputs of wrong multi-byte XOR keys from the audit (they used to score 0.67 and 0.62)
+    # outputs of wrong multi-byte XOR keys that used to score 0.67 and 0.62
     assert score_plaintext(b";_%i\x894n\\Ur-'Fc0dSw4'@t,&Dj%\\}[)ic") < DEFAULT_THRESHOLD
     assert score_plaintext(b"Y=w+\x0bf,>G ouT1b6A%fuR&ntV(w>\x1f9k+1") < DEFAULT_THRESHOLD
 
