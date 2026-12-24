@@ -78,7 +78,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from string_decoder import __version__
 
-    assert manifest["version"] == "1.0.4" == __version__
+    assert manifest["version"] == "1.0.5" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
