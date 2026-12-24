@@ -1,15 +1,11 @@
 # String Decoder
 
-A Binary Ninja plugin that decodes encrypted or encoded strings. You describe the decoder as a
-**recipe** (a chain of cipher, encoding and decompression steps, or a small per-byte program), point
-it at a selection, an address or a string-decryption function, and String Decoder decodes the bytes,
-scores how much the result looks like a real string, and writes the plaintext back: comments, tags,
-optional names and patches, and the decoded text inline in decompiled code. When the key is unknown,
-the brute-force commands search it.
-
-Everything that decodes, parses or scores is pure Python (standard library only) under
-`string_decoder/core/` and has no Binary Ninja dependency. Only `bn_adapter.py` and `plugin.py`
-talk to Binary Ninja.
+String Decoder decodes encrypted or encoded strings in Binary Ninja. You describe the decoder as a
+**recipe** (a chain of cipher, encoding and decompression steps, or a small per-byte program) and
+point it at a selection, an address or a string-decryption function. String Decoder decodes the
+bytes, scores how much each result reads as text, and writes the plaintext back as comments, tags,
+optional names and patches, and as decoded text inline in decompiled code. When the key is unknown,
+the brute-force commands search for it.
 
 ## Installation
 
@@ -21,29 +17,30 @@ folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 git clone https://github.com/y637F9QQ2x/string-decoder
 ```
 
-It needs Binary Ninja build 10601 or later with Python 3. There are no Python dependencies outside
-the standard library.
+It needs Binary Ninja build 10601 or later with Python 3.10, 3.11, 3.12 or 3.13. There are no Python
+dependencies outside the standard library.
 
 ## Quick start
 
 A typical session with a sample whose strings are decrypted by a function `decrypt_str(buf, len)`:
 
-1. **Find the decryptor.** Look for a function called with pointers to unreadable data, for example
+1. Find the decryptor, a function called with pointers to unreadable data, for example
    `decrypt_str(&data_404010, 0x12)`.
-2. **Find the key.** Select the encrypted bytes of one string and run
-   **Brute force > Brute-force selection...** (or **Brute-force strings passed to this function...**
-   inside the decryptor, which scores every key on all strings at once and is much more reliable).
-   If the bytes are Base64 or hex first, put `base64_decode` or `hex_decode` into "Recipe before the
+2. To find the key, select the encrypted bytes of one string and run
+   **Brute force > Brute-force selection...**, or run
+   **Brute-force strings passed to this function...** inside the decryptor. The second command
+   scores every key on all strings at once, so the key has to make every string readable. If the
+   bytes are Base64 or hex first, put `base64_decode` or `hex_decode` into "Recipe before the
    searched step". Pick the best candidate in the follow-up question to decode it right away or to
    save it as a profile.
-3. **Decode every call.** Put the cursor *inside the decryptor* and run
-   **Decode all calls to this function...**, or put it on a call of the decryptor anywhere and run
-   **Decode all calls to the called function...**. Enter the recipe (or choose the profile), the
-   pointer argument (0 = first) and, if the decryptor takes one, the length argument.
-4. **Check the report.** It lists every call with links to the string, the call site and the caller,
-   the decoded text, its score and what was written ("Annotated"). Choose
-   "Annotate: Preview only" first if you want to try a recipe without touching the database.
-5. **Later**, after more analysis found new calls, run **Re-run bound decoders**. To undo, use
+3. Put the cursor *inside the decryptor* and run **Decode all calls to this function...**, or put it
+   on a call of the decryptor anywhere and run **Decode all calls to the called function...**. Enter
+   the recipe (or choose the profile), the pointer argument (0 = first) and, if the decryptor takes
+   one, the length argument.
+4. The report lists every call with links to the string, the call site and the caller, the decoded
+   text, its score and what was written ("Annotated"). Choose "Annotate: Preview only" first to try
+   a recipe without touching the database.
+5. When Binary Ninja's analysis finds new calls later, run **Re-run bound decoders**. To undo, use
    Binary Ninja's Undo (one step per command) or **Clear decoder annotations...**.
 
 ## Commands
@@ -75,7 +72,7 @@ All commands are under **Plugins > String Decoder** and in the context menu.
 
 The decode dialogs offer the saved profiles and a recipe field (a chosen profile wins over the
 field; a profile's stored string settings win over the dialog's). The recipe, layout, terminator and
-call arguments you used last are remembered for each binary. Every decode dialog has an **Annotate**
+call arguments you used last are remembered for each binary. Every decode dialog has an "Annotate"
 choice: *Plausible results only* (the default, from the setting `string_decoder.onlyPlausible`),
 *All successful results*, or *Preview only (write nothing)*. When patching is enabled you are asked
 before any byte is overwritten.
@@ -101,10 +98,9 @@ shown in a message box ("... failed: reason. Details are in the log."), the deta
   reanalyzed after decoding.
 * **Names** (optional, `string_decoder.nameStrings`): a `str_<text>` symbol and a sized data variable
   (`char[n]`/`wchar16[n]` after patching, otherwise `uint8_t[n]`); user-defined names and types are
-  never replaced. The size is that of the encoded string itself - for byte-wise, stream and block
-  ciphers the decoded string and its terminator (whole blocks), the same bytes a patch writes - not
-  the bytes read after it, so the type and the inline string never cover the encrypted strings that
-  follow.
+  never replaced. The size is that of the encoded string itself, the same bytes a patch writes (see
+  Patches below), and not the bytes read after it, so the type and the inline string never cover the
+  encrypted strings that follow.
 * **Highlights** of decoded call sites (optional).
 * **Patches** (optional, `string_decoder.patchBytes`): the encoded bytes are overwritten with the
   decoded bytes. For byte-wise and stream ciphers only the decoded string and its terminator are
@@ -114,8 +110,9 @@ shown in a message box ("... failed: reason. Details are in the log."), the deta
   data did, or is longer than the encoded one. The report lists the patched ranges.
 
 All writes of one command happen in a single undoable transaction. What was written is recorded in
-the database (metadata `string_decoder.annotations`), which is what **Clear decoder annotations...**
-uses. The last results (with the full text) are stored too (`string_decoder.results`), as are the
+the database (metadata `string_decoder.annotations`), and the Clear decoder annotations... command
+works from that record. The last results (with the full text) are stored too
+(`string_decoder.results`), as are the
 decoded strings shown in decompiled code (`string_decoder.decoded`) and the decryptors decoded at
 call sites (`string_decoder.bindings`). Each is stored as versioned JSON text; damaged or unknown
 data is ignored, and the unversioned records of earlier releases are still read.
@@ -186,8 +183,8 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
     nonce or per-string key stored next to the ciphertext:
     `aes_cbc_decrypt(key=hex:..., iv=data[0:16]) | pkcs7_unpad`;
   * `$arg2` (an integer parameter) and `@$arg2:$arg3` / `@$arg3:12` (bytes at the address passed in
-    an argument) - values of the call's arguments, resolved separately for every call when decoding
-    call sites: `decrypt(buf, len, key)` is decoded with `xor_single(key=$arg2)`,
+    an argument) take their values from the call's arguments, resolved separately for every call
+    when decoding call sites: `decrypt(buf, len, key)` is decoded with `xor_single(key=$arg2)`,
     `rc4_str(p, n, keyptr, keylen)` with `rc4(key=@$arg2:$arg3)`.
 
 | Step | Parameters (defaults) | Description |
@@ -237,24 +234,23 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
 | `pkcs7_unpad` / `pkcs7_pad` | `block_size=16` | PKCS#7 padding (1..255) |
 | `dsl` | `program`, `key=hex:` | custom per-byte program, see below |
 
-Details:
-
-* **AES-CTR**: counter block j is `nonce || (counter + j)`, the counter in `counter_endian` byte
+* In `aes_ctr`, counter block j is `nonce || (counter + j)`, the counter in `counter_endian` byte
   order in the remaining 16 - len(nonce) bytes and wrapping inside them. A 16-byte nonce is a
   complete initial counter block to which `counter` is added; all 128 bits are then incremented.
-* **ChaCha20**: a 12-byte nonce uses the RFC 8439 layout (32-bit block counter); an 8-byte nonce
-  the original layout (64-bit counter); a 24-byte nonce is XChaCha20 (HChaCha20 subkey). `rounds`
-  counts single rounds (20, 12 or 8). Data that would overflow the counter is rejected.
-* **TEA/XTEA**: `rounds` counts cycles as in the reference code; `endian` is the byte order of the
-  key and data words (`little` for most x86 code, `big` for the usual published test vectors).
-  `tail=plain` leaves a partial last block unchanged instead of failing.
-* **Base64/Base32 decoding** ignores ASCII whitespace and trailing NUL bytes; padding is optional,
+* `chacha20` uses the RFC 8439 layout (32-bit block counter) with a 12-byte nonce and the original
+  layout (64-bit counter) with an 8-byte nonce; a 24-byte nonce selects XChaCha20 (HChaCha20
+  subkey). `rounds` counts single rounds (20, 12 or 8). Data that would overflow the counter is
+  rejected.
+* For TEA and XTEA, `rounds` counts cycles as in the reference code, and `endian` is the byte order
+  of the key and data words (`little` for most x86 code, `big` for the usual published test
+  vectors). `tail=plain` leaves a partial last block unchanged instead of failing.
+* Base64 and Base32 decoding ignores ASCII whitespace and trailing NUL bytes. Padding is optional,
   but if present it must be complete. Alphabets must be distinct printable ASCII characters and
   the padding character (or none, `pad=""`) must not be in the alphabet.
-* **Decompression** stops at 16 MiB of output per string, and LZMA decoders may use at most 256 MiB
-  of memory (no decompression bombs). A run over many call sites or table entries keeps at most
+* Decompression stops at 16 MiB of output per string, and LZMA decoders may use at most 256 MiB of
+  memory, which stops decompression bombs. A run over many call sites or table entries keeps at most
   256 MiB of decoded output in all (see Limitations).
-* **DES / Triple DES**: the parity bits of the key bytes are ignored, as DES does. Windows CryptoAPI
+* DES and Triple DES ignore the parity bits of the key bytes, as DES does. Windows CryptoAPI
   `CALG_DES` and `CALG_3DES` keys use CBC mode with a zero IV and PKCS#5 padding by default, for
   example `des_cbc_decrypt(key=cryptderivekey(sha1, "secret", 24, "3des"), iv=hex:0000000000000000) |
   pkcs7_unpad(block_size=8)`.
@@ -304,7 +300,7 @@ for each byte b:
   b = b ^ mem[(mem[x] + mem[y]) & 0xFF]
 ```
 
-Programs are tokenised, parsed and compiled into Python closures; nothing is passed to `eval` or
+Programs are tokenized, parsed and compiled into Python closures; nothing is passed to `eval` or
 `exec`. Source length (16384 characters), tokens (4096), nesting depth (48), statements (256) and
 variables (64) are limited. `repeat` counts are constants and `if` costs its dearer branch, so the
 cost of a run is known before it starts; runs needing more than 20,000,000 steps are rejected, and
@@ -313,7 +309,7 @@ the output is limited to 16 MiB.
 ## Plausibility score
 
 Each result gets a score from 0 to 1. Trailing NUL bytes are ignored; UTF-16 text (little- or
-big-endian, mostly ASCII-range, or with its other characters from one writing system - Cyrillic,
+big-endian, mostly ASCII-range, or with its other characters from one writing system: Cyrillic,
 Greek, Arabic and other scripts of one Unicode block, Chinese and Japanese with Kanji and Kana mixed,
 or Korean Hangul) and UTF-8 text are decoded first. The score is the cube of the share of printable
 characters, times a mix of the share of letters and digits and a language credit: mostly how typical
@@ -330,21 +326,25 @@ non-Latin script get a fixed share of the credit. The score is reduced for trans
 worse than typical strings, unknown words, characters repeating at a fixed distance (the trace of a
 wrong key byte on a constant column such as the zero high bytes of UTF-16), high byte entropy in long
 strings, control characters, a high density or variety of punctuation, unbalanced brackets, runs of
-very few distinct characters, the rarely used characters `~`, `^`, `` ` `` and `|`, many upper-case
+one to three distinct characters, the rarely used characters `~`, `^`, `` ` `` and `|`, many
+upper-case
 letters, upper-case letters wedged between a lower-case letter and a digit or symbol, digits
-scattered through words (hex strings are exempt from these), words mixing scripts, very short strings
-and non-ASCII UTF-8; UTF-16 Chinese, Japanese and Korean ranks a little below equally good Latin
+scattered through words (hex strings are exempt from these), words mixing scripts, strings shorter
+than
+four characters and non-ASCII UTF-8; UTF-16 Chinese, Japanese and Korean ranks a little below
+equally good Latin
 text. Known words (with `CamelCase` and lower-case identifiers split into words) and typical string
 tokens raise it: URL schemes, Windows paths and environment variables, registry roots, file
 extensions, module and API names, `printf` format specifiers, IPv4 addresses and words such as
 `Mozilla` or `cmd.exe`.
 
-Text that a wrong single-byte key makes of ASCII UTF-16 - every unit sharing one byte, the other
-bytes reading as ASCII text under it - is not taken for Chinese, Cyrillic or another script, and
+A wrong single-byte key turns ASCII UTF-16 into units that all share one byte while the other bytes
+still read as ASCII text; such output is not taken for Chinese, Cyrillic or another script, and
 8-bit ASCII text is not read as UTF-16. UTF-16 Chinese and Japanese text whose every byte is below
 0x80 (what ASCII text XOR an ASCII key gives) loses confidence with every ideograph from the third on,
-down to 0.4 times the score from six: only about one common ideograph in three has two such bytes. Some short strings are inherently ambiguous: Hiragana-only
-UTF-16 text whose every byte is printable ASCII is read as the 8-bit text it also is.
+down to 0.4 times the score from six: only about one common ideograph in three has two such bytes.
+Some short strings are inherently ambiguous: Hiragana-only UTF-16 text whose every byte is printable
+ASCII is read as the 8-bit text it also is.
 
 This is a heuristic. In the tests, known API names, paths, URLs, format strings, UTF-16 text and
 Cyrillic, Greek, Arabic, Chinese, Japanese and Korean text in UTF-16 and UTF-8 score above 0.5;
@@ -382,18 +382,19 @@ a key byte and solves the key under two plaintext models: 8-bit text, and UTF-16
 second byte is zero (those bytes reveal their key bytes directly, so wide strings are solved as
 reliably as narrow ones). Each column keeps the key bytes that make it look most like text, and a
 dynamic program over the cycle of columns picks the combination with the most likely character
-transitions, so neighbouring key bytes are solved together. The best keys are scored, and the most
-promising ones - the best ranked and those of the two key lengths with the highest index of
-coincidence (Friedman's test) - are refined by the best single key-byte change while the score
-improves. A key length needs at least four encrypted bytes per key byte (a UTF-16 column with a high
+transitions, so neighboring key bytes are solved together. The best keys are scored. The best ranked
+keys, and the keys of the two key lengths with the highest index of coincidence (Friedman's test),
+are then refined by the best single key-byte change while the score improves. A key length needs at
+least four encrypted bytes per key byte (a UTF-16 column with a high
 byte needs two), otherwise any key fits: a 12-byte API name under a 4-byte key, or a 40-byte
 string under a 9-byte key, has too few bytes per key byte to tell the key apart from others that
 also give text, and needs a crib (a known plaintext longer than the key fixes it whatever the length).
 
 A longer key fits noise better, the more so the fewer bytes each key byte decodes, so `xor_multi`
 candidates are ranked by their score minus a penalty of `0.05 x fitted key bytes squared / decoded
-bytes`. Key bytes the output pins down by itself - under zero UTF-16 high bytes, under a known
-plaintext, or decoding an encrypted terminator - are not fitted. The report shows the penalty and the
+bytes`. Key bytes that the output pins down by itself are not fitted: those under zero UTF-16 high
+bytes, those under a known plaintext, and those that decode an encrypted terminator. The report
+shows the penalty and the
 value candidates are ranked by, so a candidate can rank above one with a higher score.
 
 A known plaintext ("crib") is entered as text, encoded as UTF-8 or as UTF-16LE (for wide strings;
@@ -403,9 +404,10 @@ ends with an encrypted NUL byte" fixes the key byte of the last position. On an 
 function with no single data reference, the bytes searched are the instruction's own; the report says
 so.
 
-**Brute-force strings passed to this function...** reads the string of every call (as the decode
-command would) and scores each key on all of them, ranked by the mean or the lowest score; the key
-then has to make every string readable, which is far more reliable than one short string.
+For a decryptor, **Brute-force strings passed to this function...** reads the string of every call
+(as the decode command would) and scores each key on all of them, ranked by the mean or the lowest
+score. The key then has to make every string readable, while one short string alone can be
+outranked by wrong keys that keep it printable (see Plausibility score).
 
 After the report, a question offers to decode and annotate with one of the best candidates or to
 save it as a profile (together with the string settings of the run). A candidate picked for one
@@ -441,22 +443,22 @@ For every call of the decryptor, String Decoder looks at the pointer argument (0
 with Binary Ninja's `Function.get_parameter_at` and, when that has no answer, the MLIL call: constant
 values and pointers, constant data, imported addresses, a single possible value, stack addresses
 and parameters of the caller. Calls through **thunks** (functions that only jump to the decryptor)
-count as calls of the decryptor. When a call inside a **wrapper** function passes the wrapper's own
+count as calls of the decryptor. When a call inside a wrapper function passes the wrapper's own
 parameter, the calls of the wrapper are decoded instead (setting `string_decoder.followWrappers`, two
-levels deep). When the argument points to a **stack buffer** filled by constant stores before the
+levels deep). When the argument points to a stack buffer filled by constant stores before the
 call (stack strings), the bytes are rebuilt from those MLIL stores (only a call-site comment is
-written, as the string has no address). The **pointer argument** choice also handles an argument
+written, as the string has no address). The pointer argument choice also handles an argument
 that points to a pointer to the string, or to a `{pointer, length}` record. Calls whose arguments
 cannot be resolved are listed in the report as failed, with the reason.
 
-**Decode table lookups of this function...** handles decryptors such as `get_string(17)` that look
-the string up in a table: the constant index argument selects the entry of a table of pointers,
-`{pointer, length}`, `{length, pointer}` or `{offset, length}` records (offsets count from the blob
-address), fixed-size records, or NUL / UTF-16 separated strings (separators in the encoded data, or
-encrypted with the text, in which case the whole blob is decoded first).
+For decryptors such as `get_string(17)` that look the string up in a table, use
+**Decode table lookups of this function...**: the constant index argument selects the entry of a
+table of pointers, `{pointer, length}`, `{length, pointer}` or `{offset, length}` records (offsets
+count from the blob address), fixed-size records, or NUL / UTF-16 separated strings (separators in
+the encoded data, or encrypted with the text, in which case the whole blob is decoded first).
 
 Every successful run stores the decryptor's settings in the database; **Re-run bound decoders**
-repeats them for all decryptors, for example after analysis found new calls.
+repeats them for all decryptors, for example when Binary Ninja's analysis has found new calls.
 
 ## Profiles
 
@@ -493,16 +495,15 @@ dialogs say that the saved profiles could not be read and continue with the reci
 
 ## Limitations
 
-* String Decoder does not emulate a program's own decryption routine: it applies a recipe you give,
-  or a key the brute force finds for the simple cipher families listed above. Strings decoded by
-  routines that do not fit a recipe need another approach (see Prior art).
+* String Decoder does not emulate code. Strings decoded by routines that no recipe or brute-force
+  family describes need an emulation-based tool (see Prior art).
 * basE91 is not supported. Earlier releases had `base91_decode` and `base91_encode` steps; basE91 is
   defined only by its reference implementation, not by a separate specification, so String Decoder
   no longer includes an implementation of it. A recipe that names one of these steps is rejected with
   a message saying so; a profiles file that still holds such a profile is reported as unreadable with
   the same message (and never overwritten) until that profile is removed from the file.
-* The plausibility score is a heuristic (see Plausibility score): short strings can be rated wrongly,
-  so reports always show the score and the brute force lists several candidates.
+* The plausibility score is a heuristic; its measured error rates on short strings are given under
+  Plausibility score.
 * Pipeline data is limited to 16 MiB, recipes to 32 steps and 65536 characters, a selection read
   to 16 MiB and one string to 1 MiB; call-site decoding handles at most 100,000 call sites (also
   through wrappers; when there are more, the report says so and the calls Binary Ninja lists first
@@ -529,11 +530,12 @@ dialogs say that the saved profiles could not be read and continue with the reci
 
 ## Development
 
-The decoding, parsing and scoring code lives in `string_decoder/core` (standard library only). The
-Binary Ninja side (`bn_adapter.py`, `plugin.py`) is tested against an offline stand-in of the Binary
-Ninja API in `tests/fake_binaryninja`, so no Binary Ninja installation or licence is needed. Run the
-tests the way CI does (CPython 3.10 to 3.13 on Linux and Windows); the last command fails when
-the line and branch coverage of `string_decoder/core` drops below 90%:
+The decoding, parsing and scoring code lives in `string_decoder/core` (standard library only) and
+has no Binary Ninja dependency. Only `bn_adapter.py` and `plugin.py` talk to Binary Ninja; they are
+tested against an offline stand-in of the Binary Ninja API in `tests/fake_binaryninja`, so no Binary
+Ninja installation or license is needed. Run the tests the way CI does (CPython 3.10 to 3.13 on
+Linux and Windows); the last command fails when the line and branch coverage of
+`string_decoder/core` drops below 90%:
 
 ```
 python -m pip install pytest "coverage[toml]"
@@ -547,7 +549,7 @@ The tests include:
   and SP 800-38A (CBC, CFB8, CFB128, OFB and CTR) and the DES and Triple DES examples of FIPS 81,
   SP 800-20 and SP 800-67, works of the U.S. Government in the public domain;
   and `tests/data/vectors.json`, generated by `tools/make_test_vectors.py` from inputs chosen for this
-  repository with independent implementations - PyCryptodome (RC4, AES-CTR/CFB/OFB, ChaCha20,
+  repository with independent implementations: PyCryptodome (RC4, AES-CTR/CFB/OFB, ChaCha20,
   XChaCha20, HChaCha20, Salsa20), PyNaCl/libsodium (XSalsa20), the `xtea` and `xxtea` packages,
   pyzmq (Z85), the `base58` package, and Windows itself (`CryptDeriveKey`, and LZNT1 through
   `RtlCompressBuffer`). Those packages are needed only to regenerate the file; the script says how;
@@ -558,7 +560,7 @@ The tests include:
   DSL against `rc4`; compiled DSL programs against an independent reference evaluator;
 * round trips: encrypt-then-decrypt for random pipelines, recipe format/parse, DSL source
   unparse/parse, profiles save/load, string layouts write/read, encodings;
-* regression tests from the audit: brute force of an XOR-encrypted UTF-16 string, multi-byte XOR
+* regression tests: brute force of an XOR-encrypted UTF-16 string, multi-byte XOR
   recovery on 8-bit and UTF-16 strings (alone and jointly), the true plaintext outscoring every
   output the solver chose, Chinese, Japanese and Korean scoring, patching and data types that keep
   the next encrypted string intact, near-miss outputs of wrong keys;
@@ -566,18 +568,14 @@ The tests include:
 * tests of the adapter and of every command against the fake API, including the settings renamed
   from earlier releases;
 * checks of the manifest, of the entry point loaded under a random package name, and static
-  checks of the engineering rules (standard-library-only core without file access, relative
-  imports, no `eval`/`exec`, no network or subprocess modules, Python 3.10 syntax).
-
-All test data is either public domain (the NIST examples) or synthetic and machine-generated as
-described above; `tests/data/PROVENANCE.md` records where each part comes from.
+  checks of the engineering rules: the core uses only the standard library and opens no files,
+  imports are relative, the syntax is that of Python 3.10, and `eval`, `exec`, network and
+  subprocess modules are absent.
 
 | Environment variable | Effect |
 |---|---|
 | `BN_INSTALL_DIR` | Binary Ninja installation whose Python API sources `tests/test_api_conformance.py` compares the stand-in with (API members the plugin uses, signatures, enum values). Without it the usual installation folders are tried; the module is skipped when none is found, as on CI. |
 | `STRING_DECODER_PERF` | Set to `1` to run the memory measurement of call-site decoding with the shipped 256 MiB output limit per run (12 calls of a string that decompresses to 16 MiB; about 300 MiB of memory). The other tests check the same limit with a lower value. |
-
-Requires Binary Ninja build 10601 or newer. Python 3.10, 3.11, 3.12 and 3.13 are supported.
 
 ## Prior art
 
