@@ -313,7 +313,7 @@ def loads_profiles(text: Union[str, bytes]) -> List[DecoderProfile]:
         raise ParseError("profiles must be read from text or bytes")
     if len(text) > MAX_FILE_BYTES:
         raise ParseError(f"profiles file is larger than {MAX_FILE_BYTES} characters")
-    text = text[1:] if text.startswith("﻿") else text
+    text = text[1:] if text.startswith("\ufeff") else text
     if _json_depth(text) > MAX_JSON_DEPTH:
         raise ParseError(f"profiles file is nested deeper than {MAX_JSON_DEPTH} levels")
     try:
