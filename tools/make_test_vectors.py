@@ -251,7 +251,7 @@ def windows_vectors() -> Dict[str, Any]:  # pragma: no cover - Windows only
             raise OSError("RtlDecompressBuffer does not give the input back")
         packed_vectors.append({"plain": plain.hex(), "packed": packed.hex()})
     return {"cryptderivekey": derived, "lznt1": packed_vectors,
-            "system": f"Windows {sys.getwindowsversion().major}.{sys.getwindowsversion().build}"}
+            "system": "Windows"}
 
 
 def main() -> int:
