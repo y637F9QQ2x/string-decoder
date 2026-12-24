@@ -3,7 +3,7 @@
 String Decoder decodes encrypted or encoded strings in Binary Ninja. You describe the decoder as a
 **recipe** (a chain of cipher, encoding and decompression steps, or a small per-byte program) and
 point it at a selection, an address or a string-decryption function. String Decoder decodes the
-bytes, scores how much each result reads as text, and writes the plaintext back as comments, tags,
+bytes, scores how well each result reads as text, and writes the plaintext back as comments, tags,
 optional names and patches, and as decoded text inline in decompiled code. When the key is unknown,
 the brute-force commands search for it.
 
@@ -110,12 +110,12 @@ shown in a message box ("... failed: reason. Details are in the log."), the deta
   data did, or is longer than the encoded one. The report lists the patched ranges.
 
 All writes of one command happen in a single undoable transaction. What was written is recorded in
-the database (metadata `string_decoder.annotations`), and the Clear decoder annotations... command
-works from that record. The last results (with the full text) are stored too
-(`string_decoder.results`), as are the
-decoded strings shown in decompiled code (`string_decoder.decoded`) and the decryptors decoded at
-call sites (`string_decoder.bindings`). Each is stored as versioned JSON text; damaged or unknown
-data is ignored, and the unversioned records of earlier releases are still read.
+the database (metadata `string_decoder.annotations`), and the **Clear decoder annotations...**
+command works from that record. The last results (with the full text) are stored too
+(`string_decoder.results`), as are the decoded strings shown in decompiled code
+(`string_decoder.decoded`) and the decryptors decoded at call sites (`string_decoder.bindings`).
+Each is stored as versioned JSON text; damaged or unknown data is ignored, and the unversioned
+records of earlier releases are still read.
 
 Decoded strings come from untrusted binaries, so comments, tags, reports and inline strings escape
 control and format characters (including bidirectional overrides), reports escape Markdown and HTML
@@ -248,8 +248,8 @@ xor_single(0x55) | base64_decode(alphabet=urlsafe) | rc4(key="secret", drop=256)
   but if present it must be complete. Alphabets must be distinct printable ASCII characters and
   the padding character (or none, `pad=""`) must not be in the alphabet.
 * Decompression stops at 16 MiB of output per string, and LZMA decoders may use at most 256 MiB of
-  memory, which stops decompression bombs. A run over many call sites or table entries keeps at most
-  256 MiB of decoded output in all (see Limitations).
+  memory, which guards against decompression bombs. A run over many call sites or table entries
+  keeps at most 256 MiB of decoded output in all (see Limitations).
 * DES and Triple DES ignore the parity bits of the key bytes, as DES does. Windows CryptoAPI
   `CALG_DES` and `CALG_3DES` keys use CBC mode with a zero IV and PKCS#5 padding by default, for
   example `des_cbc_decrypt(key=cryptderivekey(sha1, "secret", 24, "3des"), iv=hex:0000000000000000) |
@@ -320,23 +320,19 @@ match those of the corpus's English sentences (computed from them when the plugi
 external word list or frequency table is used). Chinese, Japanese and Korean text is rated by its
 share of common characters (the first-level Hanzi of GB 2312, the first-level Kanji of JIS X 0208,
 the frequent characters of Big5, the Hangul syllables of KS X 1001 and all Kana, enumerated with
-Python's own codecs) and gains confidence with every
-character (two common characters score about 0.59, five or more about 0.9); letters of another
-non-Latin script get a fixed share of the credit. The score is reduced for transitions that read
-worse than typical strings, unknown words, characters repeating at a fixed distance (the trace of a
-wrong key byte on a constant column such as the zero high bytes of UTF-16), high byte entropy in long
-strings, control characters, a high density or variety of punctuation, unbalanced brackets, runs of
-one to three distinct characters, the rarely used characters `~`, `^`, `` ` `` and `|`, many
-upper-case
-letters, upper-case letters wedged between a lower-case letter and a digit or symbol, digits
-scattered through words (hex strings are exempt from these), words mixing scripts, strings shorter
-than
-four characters and non-ASCII UTF-8; UTF-16 Chinese, Japanese and Korean ranks a little below
-equally good Latin
-text. Known words (with `CamelCase` and lower-case identifiers split into words) and typical string
-tokens raise it: URL schemes, Windows paths and environment variables, registry roots, file
-extensions, module and API names, `printf` format specifiers, IPv4 addresses and words such as
-`Mozilla` or `cmd.exe`.
+Python's own codecs) and gains confidence with every character (two common characters score about
+0.59, five or more about 0.9); letters of another non-Latin script get a fixed share of the credit.
+The score is reduced for transitions that read worse than typical strings, unknown words, characters
+repeating at a fixed distance (the trace of a wrong key byte on a constant column such as the zero
+high bytes of UTF-16), high byte entropy in long strings, control characters, a high density or
+variety of punctuation, unbalanced brackets, runs of one to three distinct characters, the rarely
+used characters `~`, `^`, `` ` `` and `|`, many upper-case letters, upper-case letters wedged
+between a lower-case letter and a digit or symbol, digits scattered through words (hex strings are
+exempt from these), words mixing scripts, strings shorter than four characters and non-ASCII UTF-8;
+UTF-16 Chinese, Japanese and Korean ranks a little below equally good Latin text. Known words (with
+`CamelCase` and lower-case identifiers split into words) and typical string tokens raise it: URL
+schemes, Windows paths and environment variables, registry roots, file extensions, module and API
+names, `printf` format specifiers, IPv4 addresses and words such as `Mozilla` or `cmd.exe`.
 
 A wrong single-byte key turns ASCII UTF-16 into units that all share one byte while the other bytes
 still read as ASCII text; such output is not taken for Chinese, Cyrillic or another script, and
@@ -383,19 +379,19 @@ second byte is zero (those bytes reveal their key bytes directly, so wide string
 reliably as narrow ones). Each column keeps the key bytes that make it look most like text, and a
 dynamic program over the cycle of columns picks the combination with the most likely character
 transitions, so neighboring key bytes are solved together. The best keys are scored. The best ranked
-keys, and the keys of the two key lengths with the highest index of coincidence (Friedman's test),
-are then refined by the best single key-byte change while the score improves. A key length needs at
-least four encrypted bytes per key byte (a UTF-16 column with a high
-byte needs two), otherwise any key fits: a 12-byte API name under a 4-byte key, or a 40-byte
-string under a 9-byte key, has too few bytes per key byte to tell the key apart from others that
-also give text, and needs a crib (a known plaintext longer than the key fixes it whatever the length).
+keys, and the best key of each of the two key lengths with the highest index of coincidence
+(Friedman's test), are then refined by the best single key-byte change while the score improves. A
+key length needs at least four encrypted bytes per key byte (a UTF-16 column with a high byte needs
+two), otherwise any key fits: a 12-byte API name under a 4-byte key, or a 40-byte string under a
+9-byte key, has too few bytes per key byte to tell the key apart from others that also give text,
+and needs a crib (a known plaintext longer than the key fixes it whatever the length).
 
 A longer key fits noise better, the more so the fewer bytes each key byte decodes, so `xor_multi`
 candidates are ranked by their score minus a penalty of `0.05 x fitted key bytes squared / decoded
 bytes`. Key bytes that the output pins down by itself are not fitted: those under zero UTF-16 high
 bytes, those under a known plaintext, and those that decode an encrypted terminator. The report
-shows the penalty and the
-value candidates are ranked by, so a candidate can rank above one with a higher score.
+shows the penalty and the value candidates are ranked by, so a candidate can rank above one with a
+higher score.
 
 A known plaintext ("crib") is entered as text, encoded as UTF-8 or as UTF-16LE (for wide strings;
 the "Known plaintext encoding" choice), or as `hex:...` bytes. At a given byte offset it fixes key
@@ -495,8 +491,9 @@ dialogs say that the saved profiles could not be read and continue with the reci
 
 ## Limitations
 
-* String Decoder does not emulate code. Strings decoded by routines that no recipe or brute-force
-  family describes need an emulation-based tool (see Prior art).
+* String Decoder does not emulate code: it applies a recipe you give, or a key the brute force
+  finds for the simple cipher families listed above. Strings decoded by routines that do not fit a
+  recipe need another approach (see Prior art).
 * basE91 is not supported. Earlier releases had `base91_decode` and `base91_encode` steps; basE91 is
   defined only by its reference implementation, not by a separate specification, so String Decoder
   no longer includes an implementation of it. A recipe that names one of these steps is rejected with
@@ -569,8 +566,8 @@ The tests include:
   from earlier releases;
 * checks of the manifest, of the entry point loaded under a random package name, and static
   checks of the engineering rules: the core uses only the standard library and opens no files,
-  imports are relative, the syntax is that of Python 3.10, and `eval`, `exec`, network and
-  subprocess modules are absent.
+  imports are relative, the syntax is that of Python 3.10, `eval` and `exec` are not called, and
+  no network or subprocess module is imported.
 
 | Environment variable | Effect |
 |---|---|
